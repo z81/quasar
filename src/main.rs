@@ -49,6 +49,7 @@ mod schedule_api;
 mod schedule_delivery;
 mod schedule_tool;
 mod schedules;
+mod telegram;
 mod timer_api;
 mod timer_tool;
 mod station_config;

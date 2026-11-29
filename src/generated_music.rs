@@ -20,7 +20,7 @@ pub async fn status(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if query.contains_key("library") {
-        return invoke(&state, &duid, "generated_music_library", json!({})).await;
+        return response(invoke(&state, &duid, "generated_music_library", json!({})).await);
     }
     if let Some(id) = query.get("download") {
         if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -43,7 +43,7 @@ pub async fn status(
             None => failure(StatusCode::NOT_FOUND, "Трек недоступен"),
         };
     }
-    invoke(&state, &duid, "generated_music_status", json!({})).await
+    response(invoke(&state, &duid, "generated_music_status", json!({})).await)
 }
 
 pub async fn action(
@@ -75,6 +75,27 @@ pub async fn action(
             "Слишком длинное описание музыки",
         );
     }
+    if let Some(object) = body.as_object_mut() {
+        object.remove("action");
+    }
+    response(invoke(&state, &duid, name, body).await)
+}
+
+type MusicResult = Result<Value, (StatusCode, String)>;
+
+fn response(result: MusicResult) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err((status, message)) => failure(status, &message),
+    }
+}
+
+pub(crate) async fn invoke(
+    state: &ApiState,
+    duid: &str,
+    name: &str,
+    mut arguments: Value,
+) -> MusicResult {
     if matches!(
         name,
         "generate_music"
@@ -83,23 +104,19 @@ pub async fn action(
             | "play_generated_playlist"
             | "resume_generated_music"
             | "pause_generated_music"
-    ) && !state.registry.is_connected(&duid)
+    ) && !state.registry.is_connected(duid)
     {
-        return failure(StatusCode::CONFLICT, "Колонка не подключена");
+        return Err((StatusCode::CONFLICT, "Колонка не подключена".into()));
     }
-    if let Some(object) = body.as_object_mut() {
-        object.remove("action");
-    }
-    invoke(&state, &duid, name, body).await
-}
-
-async fn invoke(state: &ApiState, duid: &str, name: &str, mut arguments: Value) -> Response {
     let context = state.runtime.snapshot();
     if !context.remote.owns(name) {
         if name != "generated_music_status" {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "Stable Audio не подключён");
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Stable Audio не подключён".into(),
+            ));
         }
-        return Json(json!({"configured": false, "ready": false, "state": "idle"})).into_response();
+        return Ok(json!({"configured": false, "ready": false, "state": "idle"}));
     }
     if matches!(
         name,
@@ -107,20 +124,18 @@ async fn invoke(state: &ApiState, duid: &str, name: &str, mut arguments: Value) 
     ) {
         let prompt = arguments["prompt"].as_str().unwrap_or_default().trim();
         if prompt.is_empty() || prompt.chars().count() > 1000 {
-            return failure(
+            return Err((
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "Опишите музыку: от 1 до 1000 символов",
-            );
+                "Опишите музыку: от 1 до 1000 символов".into(),
+            ));
         }
         if prompt.chars().any(is_russian_letter) {
             if !context.processor_ready() {
-                return failure(StatusCode::SERVICE_UNAVAILABLE,
-                    "Для перевода описания настройте языковую модель в Quasar или введите описание по-английски.");
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "Для перевода описания настройте языковую модель в Quasar или введите описание по-английски.".into()));
             }
             match tokio::time::timeout(Duration::from_secs(25), translate_prompt(&context, prompt)).await {
                 Ok(Ok(english)) => arguments["prompt"] = json!(english),
-                _ => return failure(StatusCode::BAD_GATEWAY,
-                    "Не удалось перевести описание музыки. Повторите запрос или введите описание по-английски."),
+                _ => return Err((StatusCode::BAD_GATEWAY, "Не удалось перевести описание музыки. Повторите запрос или введите описание по-английски.".into())),
             }
         }
     }
@@ -142,21 +157,24 @@ async fn invoke(state: &ApiState, duid: &str, name: &str, mut arguments: Value) 
                     .and_then(|n| StatusCode::from_u16(n).ok())
                     .filter(|s| s.is_client_error() || s.is_server_error())
                     .unwrap_or(StatusCode::BAD_GATEWAY);
-                failure(
+                Err((
                     status,
-                    value["error"].as_str().unwrap_or("Ошибка Stable Audio"),
-                )
+                    value["error"]
+                        .as_str()
+                        .unwrap_or("Ошибка Stable Audio")
+                        .to_owned(),
+                ))
             }
-            Ok(value) if value["duid"].as_str() == Some(duid) => Json(value).into_response(),
-            _ => failure(
+            Ok(value) if value["duid"].as_str() == Some(duid) => Ok(value),
+            _ => Err((
                 StatusCode::BAD_GATEWAY,
-                "Непонятный ответ генератора музыки",
-            ),
+                "Непонятный ответ генератора музыки".into(),
+            )),
         },
-        Err(_) => failure(
+        Err(_) => Err((
             StatusCode::BAD_GATEWAY,
-            "Генератор музыки не выполнил запрос. Проверьте его состояние перед повтором.",
-        ),
+            "Генератор музыки не выполнил запрос. Проверьте его состояние перед повтором.".into(),
+        )),
     }
 }
 

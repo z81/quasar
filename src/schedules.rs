@@ -56,6 +56,13 @@ pub trait Delivery: Send + Sync {
     async fn cancel(&self, duid: &str, run_id: &str) -> anyhow::Result<()>;
 }
 
+#[derive(Clone, Copy)]
+enum ActiveSignal<'a> {
+    Schedule(&'a str),
+    Wake { id: &'a str, run: &'a str },
+    Occurrence(&'a str),
+}
+
 pub struct Scheduler {
     pub sleep: Arc<crate::music_sleep::SleepTimers>,
     storage: Arc<Storage>,
@@ -374,11 +381,11 @@ impl Scheduler {
     }
 
     pub async fn stop(&self, duid: &str, id: &str) -> Result<Schedule> {
-        self.end_alarm(duid, id, false, None).await
+        self.end_alarm(duid, ActiveSignal::Schedule(id), false).await
     }
 
     pub async fn snooze(&self, duid: &str, id: &str) -> Result<Schedule> {
-        self.end_alarm(duid, id, true, None).await
+        self.end_alarm(duid, ActiveSignal::Schedule(id), true).await
     }
 
     pub async fn stop_all(&self, duid: &str) -> Result<Option<(Schedule, bool)>> {
@@ -427,32 +434,65 @@ impl Scheduler {
     }
 
     pub async fn wake(&self, duid: &str, id: &str, run_id: &str) -> Result<Schedule> {
-        self.end_alarm(duid, id, false, Some(run_id)).await
+        self.end_alarm(duid, ActiveSignal::Wake { id, run: run_id }, false)
+            .await
+    }
+
+    /// A chat button addresses exactly the occurrence visible when its message was sent.
+    pub(crate) async fn end_occurrence(
+        &self,
+        duid: &str,
+        run: &str,
+        snooze: bool,
+    ) -> Result<Schedule> {
+        self.end_alarm(duid, ActiveSignal::Occurrence(run), snooze)
+            .await
     }
 
     async fn end_alarm(
         &self,
         duid: &str,
-        id: &str,
+        signal: ActiveSignal<'_>,
         snooze: bool,
-        wake_run: Option<&str>,
     ) -> Result<Schedule> {
         self.require_station(duid).await?;
         self.change(|doc| {
-            let target = find_mut(doc, duid, id)?;
-            if !target.schedule.kind.rings()
-                || ((snooze || wake_run.is_some()) && target.schedule.kind != Kind::Alarm)
-                || wake_run.is_some_and(|run| target.schedule.active_run_id.as_deref() != Some(run))
-                || target.schedule.active_run_id.is_none()
-            {
-                return Err(ScheduleError::Conflict(
+            let inactive = || {
+                ScheduleError::Conflict(
                     "Этот будильник или таймер сейчас не звонит либо не поддерживает повтор".into(),
-                ));
+                )
+            };
+            let target = match signal {
+                ActiveSignal::Schedule(id) => find_mut(doc, duid, id)?,
+                ActiveSignal::Wake { id, run } => {
+                    let target = find_mut(doc, duid, id)?;
+                    if target.schedule.kind != Kind::Alarm
+                        || target.schedule.active_run_id.as_deref() != Some(run)
+                    {
+                        return Err(inactive());
+                    }
+                    target
+                }
+                ActiveSignal::Occurrence(run) => doc
+                    .entries
+                    .iter_mut()
+                    .find(|entry| {
+                        entry.schedule.duid == duid
+                            && entry.schedule.active_run_id.as_deref() == Some(run)
+                    })
+                    .ok_or_else(inactive)?,
+            };
+            if !target.schedule.kind.rings()
+                || target.schedule.active_run_id.is_none()
+                || (snooze && target.schedule.kind != Kind::Alarm)
+            {
+                return Err(inactive());
             }
+            let id = target.schedule.id.clone();
             let channel = AlarmChannel::of(&target.schedule);
             ensure_no_claims(doc, duid)?;
             retire(doc, duid, channel, "stopped", Utc::now());
-            let target = find_mut(doc, duid, id)?;
+            let target = find_mut(doc, duid, &id)?;
             if snooze {
                 target.schedule.snoozed_until = Some(stamp(Utc::now() + Duration::minutes(10)));
                 target.schedule.enabled = true;

@@ -179,3 +179,23 @@
 @media (prefers-reduced-motion: reduce) {
   .app .toggle-field > input[type="checkbox"], .app .toggle-field > input[type="checkbox"]::before { transition: none; }
 }
+
+.app .telegram-settings { max-width: 720px; }
+.app .telegram-settings > h2 { margin-top: 0; }
+.app .telegram-settings h3 { margin: 20px 0 8px; }
+.app .telegram-settings .form-help + button,
+.app .telegram-settings .form-help + .gm-actions { margin-top: 10px; }
+.telegram-connection { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 4px 0 18px; border-bottom: 1px solid var(--line); }
+.telegram-account { font-weight: 700; overflow-wrap: anywhere; }
+.telegram-settings a:not(.qc-button) { color: var(--accent-text); text-decoration: underline; text-underline-offset: 3px; }
+.telegram-token-actions, .telegram-settings h3 ~ .telegram-token-form { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
+.telegram-invitation { display: grid; justify-items: start; gap: 12px; font-size: 14px; }
+.telegram-invitation p { line-height: 1.6; }
+.telegram-invitation summary { cursor: pointer; color: var(--secondary); }
+.telegram-invitation code { display: block; margin-top: 8px; padding: 8px 12px; border-radius: 8px; background: var(--surface-soft); color: var(--text); user-select: all; overflow-wrap: anywhere; }
+.telegram-invitation details { min-width: 0; max-width: 100%; }
+.telegram-settings .qc-button { width: fit-content; }
+@media (max-width: 700px) {
+  .app .settings-tabs { overflow-x: auto; scrollbar-width: thin; }
+  .app .settings-tab { flex: 0 0 auto; white-space: nowrap; }
+}

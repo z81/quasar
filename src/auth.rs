@@ -512,8 +512,12 @@ pub(crate) async fn require_device_session(
     manager: &AuthManager,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
+    panel_access(manager, headers).await.map(|_| ())
+}
+
+async fn panel_access(manager: &AuthManager, headers: &HeaderMap) -> Result<Access, Response> {
     match manager.access(headers).await {
-        Ok(Some(Access::Open | Access::Owner)) => Ok(()),
+        Ok(Some(access @ (Access::Open | Access::Owner))) => Ok(access),
         Ok(Some(Access::Token)) => Err(error(
             StatusCode::FORBIDDEN,
             "Подключение к колонке недоступно через API-токен",
@@ -528,14 +532,19 @@ pub(crate) async fn require_device_access(
     manager: &AuthManager,
     headers: &HeaderMap,
 ) -> Result<(), Response> {
-    require_device_session(manager, headers).await?;
+    panel_editor_is_owner(manager, headers).await.map(|_| ())
+}
+
+/// Identifies the owner session in the same-origin web panel, or its optional open mode.
+pub(crate) async fn panel_editor_is_owner(manager: &AuthManager, headers: &HeaderMap) -> Result<bool, Response> {
+    let access = panel_access(manager, headers).await?;
     if !same_origin(headers, true) {
         return Err(error(
             StatusCode::FORBIDDEN,
             "Подключение к колонке доступно только с этой страницы Quasar",
         ));
     }
-    Ok(())
+    Ok(access == Access::Owner)
 }
 
 fn signed_in(manager: &AuthManager, headers: &HeaderMap) -> Response {
@@ -627,11 +636,11 @@ fn new_secret() -> String {
     )
 }
 
-fn secret_hash(secret: &str) -> String {
+pub(crate) fn secret_hash(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
-fn equal_hash(left: &str, right: &str) -> bool {
+pub(crate) fn equal_hash(left: &str, right: &str) -> bool {
     left.len() == right.len()
         && left
             .as_bytes()

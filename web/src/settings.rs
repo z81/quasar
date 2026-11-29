@@ -1,5 +1,6 @@
 #[path = "tts_library.rs"]
 mod tts_library;
+mod telegram;
 
 use dioxus::prelude::*;
 use serde_json::{json, Value};
@@ -16,12 +17,15 @@ pub fn Settings(state: ControlState, #[props(default)] station: bool) -> Element
     rsx! {
         div { class: "settings-tabs", role: "tablist", aria_label: "Область настроек",
             button { class: if tab() == "server" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "server", onclick: move |_| tab.set("server"), Icon { name: "settings", size: 16 } "Сервер" }
+            button { class: if tab() == "telegram" { "settings-tab active" } else { "settings-tab" }, r#type: "button", role: "tab", aria_selected: tab() == "telegram", onclick: move |_| tab.set("telegram"), Icon { name: "send", size: 16 } "Telegram" }
             button { class: if tab() == "station" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "station", onclick: move |_| tab.set("station"), Icon { name: "speaker", size: 16 } "Колонка" }
             button { class: if tab() == "voices" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "voices", onclick: move |_| tab.set("voices"), Icon { name: "home", size: 16 } "Домочадцы" }
             button { class: if tab() == "tts" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "tts", onclick: move |_| tab.set("tts"), Icon { name: "volume-up", size: 16 } "Голоса озвучки" }
         }
         if tab() == "server" {
             crate::server_settings::ServerSettings { state }
+        } else if tab() == "telegram" {
+            telegram::TelegramSettings { state }
         } else if tab() == "tts" {
             tts_library::VoiceLibrary { state }
             crate::pronunciations::Settings { state }

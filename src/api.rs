@@ -79,6 +79,7 @@ pub fn router(state: Arc<ApiState>, auth: Arc<crate::auth::AuthManager>) -> Rout
         .fallback(|| async { (StatusCode::NOT_FOUND, "NOT_FOUND") })
         .with_state(state.clone())
         .merge(crate::device_access::router(state.clone(), auth.clone()))
+        .merge(crate::telegram::router(state.clone(), auth.clone()))
         .merge(crate::display_widgets::router(state.clone(), auth.clone()))
         .merge(crate::animation_presets::router(state.clone(), auth.clone()))
         .merge(crate::automations::router(state.clone(), auth.clone()))
@@ -352,6 +353,16 @@ async fn dispatch(
         Ok(feedback) => feedback,
         Err(response) => return response,
     };
+    let delivered = deliver_tracked(state, duid, &feedback, command).await;
+    Json(json!({"delivered":delivered,"commandId":feedback.id})).into_response()
+}
+
+pub(crate) async fn deliver_tracked(
+    state: &ApiState,
+    duid: &str,
+    feedback: &crate::control::CommandFeedback,
+    command: StationCommand,
+) -> usize {
     let delivered = state.registry.send(
         duid,
         StationCommand::Tracked {
@@ -363,7 +374,7 @@ async fn dispatch(
     if delivered == 0 {
         feedback.failed("Нет открытого соединения с колонкой").await;
     }
-    Json(json!({"delivered":delivered,"commandId":feedback.id})).into_response()
+    delivered
 }
 
 async fn player_status(
@@ -411,31 +422,36 @@ async fn player_action(
         Ok(feedback) => feedback,
         Err(response) => return response,
     };
+    match apply_player_action(&state, &duid, &body, &feedback).await {
+        Ok(receipt) => Json(json!({"delivered":receipt.delivered,"result":receipt.result,"commandId":feedback.id})).into_response(),
+        Err(error) => (error.0, error.1).into_response(),
+    }
+}
+
+pub(crate) async fn apply_player_action(
+    state: &ApiState,
+    duid: &str,
+    body: &Value,
+    feedback: &crate::control::CommandFeedback,
+) -> Result<crate::player::PlayerReceipt, crate::player::PlayerError> {
     feedback.running().await;
     if body["action"] == "set_volume" && body["volume"].as_u64().is_some_and(|v| v <= 100) {
-        if let Err(error) = state.schedules.sleep.yield_volume(&duid).await {
+        if let Err(error) = state.schedules.sleep.yield_volume(duid).await {
+            tracing::error!("Error on player: {error:#}");
             feedback.failed("Не удалось изменить громкость таймера сна").await;
-            return internal_error("player", &error);
+            return Err(crate::player::PlayerError(StatusCode::INTERNAL_SERVER_ERROR, "Не удалось обработать запрос. Проверьте журнал сервера."));
         }
     }
-    match crate::player::action(&state.registry, &state.runtime.snapshot().remote, &duid, &body).await {
+    let result = crate::player::action(&state.registry, &state.runtime.snapshot().remote, duid, body).await;
+    match &result {
         Ok(receipt) => {
             feedback.delivered(receipt.delivered).await;
-            feedback
-                .action(
-                    body["action"].as_str().unwrap_or("player"),
-                    "sent",
-                    Some(&receipt.result),
-                )
-                .await;
+            feedback.action(body["action"].as_str().unwrap_or("player"), "sent", Some(&receipt.result)).await;
             feedback.completed().await;
-            Json(json!({"delivered":receipt.delivered,"result":receipt.result,"commandId":feedback.id})).into_response()
         }
-        Err(error) => {
-            feedback.failed(error.1).await;
-            (error.0, error.1).into_response()
-        }
+        Err(error) => feedback.failed(error.1).await,
     }
+    result
 }
 
 /// A request body that is rejected

@@ -388,6 +388,11 @@ pub async fn action(
         let result = remote.call_by_name(function, &Some(json!({})), duid,
             &json!({"serverType":"quasar", "deviceId":duid})).await
             .map_err(|_| PlayerError(StatusCode::BAD_GATEWAY, "Генератор музыки недоступен"))?;
+        let accepted = serde_json::from_str::<Value>(&result).is_ok_and(|value|
+            value["duid"].as_str() == Some(duid) && value["ok"] != false);
+        if !accepted {
+            return Err(PlayerError(StatusCode::BAD_GATEWAY, "Аудиосервис не подтвердил команду плеера"));
+        }
         return Ok(PlayerReceipt { delivered: 1, result });
     }
     let directive = match name {

@@ -43,17 +43,8 @@ pub(super) async fn recognize(
             "Для команды запишите голосовое до 5 МБ.",
         )
         .await?;
-    let format = if data.starts_with(b"OggS") {
-        VoiceFormat::Ogg
-    } else if data.get(4..8) == Some(b"ftyp") {
-        VoiceFormat::M4a
-    } else if data.starts_with(b"ID3")
-        || (data.first() == Some(&0xff) && data.get(1).is_some_and(|b| b & 0xe0 == 0xe0))
-    {
-        VoiceFormat::Mp3
-    } else {
-        return Err("Не удалось прочитать голосовое. Запишите его микрофоном Telegram.".into());
-    };
+    let format = VoiceFormat::detect(&data)
+        .ok_or("Не удалось прочитать голосовое. Запишите его микрофоном Telegram.")?;
     let session = giga.start_with_format(format, Some(MAX_SECONDS));
     session.push_audio(&data);
     let transcript = session
@@ -86,7 +77,9 @@ pub(super) async fn interpret(
 ) -> Result<Intent, String> {
     let normalized = phrases::normalize(transcript);
     let (station, text) = phrases::target(&normalized, stations, grants, selected)?;
-    let action = match phrases::parse(text)? {
+    let corrected = api.control.correct_asr(&station.duid, text);
+    let text = phrases::normalize(&corrected);
+    let action = match phrases::parse(&text)? {
         phrases::Parsed::Command(cmd) => Action::Command(cmd),
         phrases::Parsed::Music(query) => {
             match music_source::explicit(&api.storage, &station.duid)

@@ -160,9 +160,14 @@ impl Mcp {
             let supported = crate::home_assistant::registry::websocket_url(&server.url).is_some()
                 || server.live_context_tool().is_some()
                 || server.dashboard.lock().await.is_some();
-            if supported { Some(server.dashboard().await) } else { None }
+            if supported { Some(server.dashboard(false).await) } else { None }
         });
         futures_util::future::join_all(snapshots).await.into_iter().flatten().collect()
+    }
+
+    pub(crate) async fn dashboard_source(&self, source: &str, fresh: bool) -> Option<crate::home_assistant::Snapshot> {
+        let server = self.servers.iter().find(|s| s.prefix == source)?;
+        Some(server.dashboard(fresh).await)
     }
 
     pub async fn dashboard_action(&self, action: &crate::home_assistant::controls::Action) -> Result<(), crate::home_assistant::controls::ActionError> {
@@ -310,12 +315,12 @@ impl Server {
         *current = tools;
     }
 
-    async fn dashboard(&self) -> crate::home_assistant::Snapshot {
+    async fn dashboard(&self, fresh: bool) -> crate::home_assistant::Snapshot {
         use crate::home_assistant::{self, Snapshot};
         // Coalesce concurrent browser polls, including failures. Settings reload creates a new client.
         let mut cache = self.dashboard.lock().await;
         if let Some((checked, snapshot)) = cache.as_ref() {
-            if checked.elapsed() < Duration::from_secs(4) {
+            if !fresh && checked.elapsed() < Duration::from_secs(4) {
                 return snapshot.clone();
             }
         }

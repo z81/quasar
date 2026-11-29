@@ -341,8 +341,10 @@ impl Request {
                 return;
             }
         };
+        let raw = text;
+        let text = self.control.correct_asr(&self.device_id, &raw).into_owned();
         if let Some(feedback) = &self.feedback {
-            feedback.recognized(&text, provider, stt_latency).await;
+            feedback.recognized(&raw, &text, provider, stt_latency).await;
         }
         // at gigastt's end of utterance the station got its AsrResult already
         if !ended_by_gigastt {

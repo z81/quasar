@@ -80,6 +80,7 @@ type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStre
 
 #[derive(Clone)]
 pub struct Gigastt {
+    music: std::sync::Arc<crate::remote::RemoteServers>,
     ws_url: String,
     /// None: manual endpointing, the station's Close ends the utterance
     endpointing: Option<Endpointing>,
@@ -103,14 +104,14 @@ impl Endpointing {
 
 impl Gigastt {
     /// The recognizer of STT_PROVIDER=gigaam; a misconfiguration stops the server at start
-    pub fn from_config(config: &Config) -> Option<Self> {
+    pub fn from_config(config: &Config, music: std::sync::Arc<crate::remote::RemoteServers>) -> Option<Self> {
         if config.stt_provider != SttProvider::GigaAm {
             return None;
         }
         let base_url = config.gigastt_url.as_deref().expect("GIGASTT_URL is required with STT_PROVIDER=gigaam");
         let endpointing = (config.end_of_speech == EndOfSpeech::Server)
             .then_some(Endpointing { min_silence_ms: config.gigastt_min_silence_ms });
-        let gigastt = Self::new(base_url, endpointing).unwrap_or_else(|error| panic!("{error:#}"));
+        let gigastt = Self::new(base_url, endpointing, music).unwrap_or_else(|error| panic!("{error:#}"));
         match endpointing {
             Some(Endpointing { min_silence_ms }) => tracing::info!(
                 "speech recognition: gigastt at {} (OpenRouter as fallback); an utterance ends after {min_silence_ms} ms \
@@ -127,14 +128,14 @@ impl Gigastt {
     }
 
     /// `base_url` is the server's HTTP address, e.g. http://gigastt:9876
-    fn new(base_url: &str, endpointing: Option<Endpointing>) -> Result<Self> {
+    fn new(base_url: &str, endpointing: Option<Endpointing>, music: std::sync::Arc<crate::remote::RemoteServers>) -> Result<Self> {
         let base_url = base_url.trim().trim_end_matches('/');
         let ws_url = match base_url.split_once("://") {
             Some(("http" | "ws", rest)) => format!("ws://{rest}/v1/ws"),
             // no TLS client: gigastt runs next to this server, on a private network
             _ => bail!("GIGASTT_URL must be a plain http:// address, not '{base_url}'"),
         };
-        Ok(Self { ws_url, endpointing })
+        Ok(Self { music, ws_url, endpointing })
     }
 
     /// Starts recognizing one voice input; dropping the handle stops it
@@ -157,6 +158,7 @@ impl Gigastt {
         // ends on its own: at the transcript, a failure, or a cancellation
         // (then within CLOSE_TIMEOUT)
         tokio::spawn(async move {
+            let _priority = gigastt.music.prioritize_speech(Some(&gigastt.ws_url));
             let outcome = gigastt.session(audio_receiver, endpoints, cancelled, format, max_seconds).await;
             if let Err(error) = &outcome {
                 tracing::debug!("gigastt session ended: {error:#}");

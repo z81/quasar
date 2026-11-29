@@ -28,7 +28,7 @@ pub struct OptionValue {
     pub(crate) label: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     pub source: String,
@@ -448,6 +448,11 @@ pub fn prepare(registry: &Registry, action: &Action) -> Result<Value, ActionErro
         .ok_or(Invalid(
             "Устройство больше недоступно для Assist. Обновите список.",
         ))?;
+    prepare_entity(entity, action)
+}
+
+pub(crate) fn prepare_entity(entity: &super::Entity, action: &Action) -> Result<Value, ActionError> {
+    use ActionError::Invalid;
     if action.operational_only && entity.category.as_deref() == Some("config") {
         return Err(Invalid("Этот параметр изменяется в настройках устройства."));
     }

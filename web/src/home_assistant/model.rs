@@ -34,6 +34,34 @@ pub(crate) struct Entity {
 }
 
 impl Entity {
+    pub(crate) fn target_states(&self) -> (bool, std::collections::BTreeMap<&str, &str>) {
+        let known_states: &[&str] = match self.domain.as_str() {
+            "binary_sensor" | "light" | "switch" | "input_boolean" | "fan" | "humidifier" => {
+                &["off", "on"]
+            }
+            "cover" => &["closed", "opening", "open", "closing"],
+            _ => &[],
+        };
+        let mut options = std::collections::BTreeMap::new();
+        for raw in known_states {
+            options.insert(*raw, self.state_label(raw));
+        }
+        if !self.unavailable() {
+            options
+                .entry(self.state.as_str())
+                .or_insert_with(|| self.state_label(&self.state));
+        }
+        // Only the HVAC mode control represents the entity state. Presets and fan modes are attributes.
+        if self.domain == "climate" {
+            if let Some(mode) = self.controls.iter().find(|control| control.id == "mode") {
+                for choice in &mode.options {
+                    options.entry(&choice.value).or_insert(&choice.label);
+                }
+            }
+        }
+        (!known_states.is_empty(), options)
+    }
+
     pub fn unavailable(&self) -> bool {
         matches!(self.state.as_str(), "unavailable" | "unknown")
     }

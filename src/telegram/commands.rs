@@ -55,6 +55,7 @@ pub(super) const MENU: &[(&str, &str)] = &[
     ("menu", "Открыть пульт"),
     ("shortcuts", "Настроить быстрые кнопки"),
     ("voice", "Как отправить голосовую команду"),
+    ("intercom", "Передать голосовую запись на колонку"),
     ("station", "Состояние колонки, диагностика, звуки и голоса"),
     ("anim", "Дисплей, кольцо и логотип"),
     ("home", "Комнаты и устройства умного дома"),
@@ -215,6 +216,7 @@ fn sections(help: bool, grants: &super::access::Grants) -> Reply {
         ("Голосовые", "/voice"),
         ("Справка", "/help"),
     ]);
+    reply.row(&[("Передать голосовое на колонку", "/intercom")]);
     reply.row(&[("‹ Пульт", "/menu")]);
     filter(&mut reply, grants);
     reply
@@ -232,7 +234,7 @@ pub(super) fn bind(reply: &mut Reply, key: &str, prefix: char, grants: &super::a
     for (_, data) in reply.keyboard.iter_mut().flatten() {
         if !matches!(
             split(data).0,
-            "/menu" | "/sections" | "/help" | "/devices" | "/pinpanel"
+            "/menu" | "/sections" | "/help" | "/devices" | "/pinpanel" | "/intercom"
         ) {
             *data = format!("{prefix}{key} {data}");
         }

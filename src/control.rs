@@ -1,4 +1,6 @@
 //! Persistent command results and saved commands for the management UI.
+mod corrections;
+
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
@@ -40,6 +42,8 @@ pub struct CommandRecord {
     pub station: String,
     pub label: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognized_text: Option<String>,
     pub path: String,
     pub body: Value,
     pub status: String,
@@ -55,6 +59,7 @@ pub struct Control {
     pub storage: Arc<Storage>,
     records: Mutex<HashMap<String, CommandRecord>>,
     favorites_lock: Mutex<()>,
+    corrections: corrections::Dictionary,
 }
 
 impl Control {
@@ -91,7 +96,9 @@ impl Control {
             }
             records.insert(record.id.clone(), record);
         }
+        let corrections = corrections::Dictionary::load(&storage).await?;
         Ok(Arc::new(Self {
+            corrections,
             storage,
             records: Mutex::new(records),
             favorites_lock: Mutex::new(()),
@@ -128,6 +135,7 @@ impl Control {
             station: station.into(),
             label: label.into(),
             text,
+            recognized_text: None,
             path: format!("/devices/{duid}/{replay_action}"),
             body,
             status: if action == "voice" { "running" } else { "queued" }.into(),
@@ -219,9 +227,10 @@ impl CommandFeedback {
     pub async fn delivered(&self, count: usize) {
         self.update(|record| record.delivered = count).await;
     }
-    pub async fn recognized(&self, text: &str, provider: String, elapsed: std::time::Duration) {
+    pub async fn recognized(&self, raw: &str, text: &str, provider: String, elapsed: std::time::Duration) {
         self.update(|record| {
             record.text = text.to_owned();
+            record.recognized_text = Some(raw.to_owned());
             record.body["eventText"] = json!(text);
             record.timings.push(TurnTiming {
                 label: format!("От конца фразы до текста · {provider}"),
@@ -314,8 +323,9 @@ impl Drop for FeedbackGuard {
     }
 }
 
-pub fn router(control: Arc<Control>) -> Router {
+pub fn router(control: Arc<Control>, auth: Arc<crate::auth::AuthManager>) -> Router {
     Router::new()
+        .merge(corrections::router(auth))
         .route("/control/status", get(status))
         .route("/control/history", get(history).delete(clear_history))
         .route("/control/favorites", get(favorites).post(save_favorite))

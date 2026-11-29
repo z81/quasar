@@ -1,3 +1,6 @@
+use super::expiry::{self, Term};
+use chrono::{Timelike, Utc};
+use chrono_tz::Tz;
 use std::collections::BTreeSet;
 
 use crate::{
@@ -16,10 +19,14 @@ fn page(
     requested: usize,
     id: i64,
     member: &Member,
+    zone: Tz,
 ) -> Reply {
     let p = requested.min(stations.len().saturating_sub(1) / PAGE);
     let key = &member.ticket;
-    let mut r = Reply::new(format!("Доступ для {} · {id}\nВыберите разделы и колонки. Умный дом открывает устройства общего дома.", member.name));
+    let mut r = Reply::new(format!(
+        "Доступ для {} · {id}\nВыберите разделы и колонки. Умный дом открывает устройства общего дома.",
+        member.name
+    ));
     for pair in Feature::ALL.chunks(2) {
         r.keyboard.push(
             pair.iter()
@@ -59,11 +66,39 @@ fn page(
         }
         r.keyboard.push(nav);
     }
+    let now = Utc::now();
+    let until = member.term.until(grants.expires_at, zone, now);
+    let evening_label = if now.with_timezone(&zone).hour() >= 23 {
+        "До 23:00 завтра"
+    } else {
+        "До 23:00"
+    };
+    r.text
+        .push_str(&format!("\nСрок · {}", expiry::label(until, zone)));
+    r.keyboard.push(
+        [
+            (evening_label, "evening", Term::Evening),
+            ("На сутки", "day", Term::Day),
+            ("Бессрочно", "always", Term::Unlimited),
+        ]
+        .into_iter()
+        .map(|(label, slug, term)| {
+            let checked = member.term == term
+                || (term == Term::Unlimited
+                    && member.term == Term::Keep
+                    && grants.expires_at.is_none());
+            (
+                format!("{} {label}", mark(checked)),
+                format!("/users term {key} {slug} {p}"),
+            )
+        })
+        .collect(),
+    );
     if stations.is_empty() {
         r.text.push_str("\nКолонки пока не зарегистрированы.");
     }
     if !grants.features.is_empty() && grants.stations.as_ref().is_none_or(|ids| !ids.is_empty()) {
-        let label = if member.role == Role::Approved {
+        let label = if member.effective_role() == Role::Approved {
             "Сохранить права"
         } else {
             "Одобрить доступ"
@@ -90,6 +125,7 @@ pub(super) async fn edit(
     action: &str,
     arg: &str,
     page_arg: &str,
+    selected: Option<&str>,
 ) -> Vec<(i64, Reply)> {
     if action == "cancel" {
         member.draft = None;
@@ -102,22 +138,42 @@ pub(super) async fn edit(
             return vec![(
                 owner,
                 Reply::new("Не удалось загрузить колонки. Откройте /users ещё раз."),
-            )]
+            )];
         }
     };
     stations.retain(|s| !s.duid.is_empty() && s.duid != "all");
     stations.sort_by(|a, b| a.name.cmp(&b.name).then(a.duid.cmp(&b.duid)));
+    let role = member.effective_role();
+    // Use the owner's selected station, then the only available station, then the configured server zone.
+    let station = selected
+        .and_then(|id| stations.iter().find(|s| s.duid == id))
+        .or_else(|| (stations.len() == 1).then(|| &stations[0]));
+    let station_zone = station.and_then(|s| {
+        s.timezone
+            .clone()
+            .or_else(|| api.registry.effective_timezone(&s.duid))
+    });
+    let zone = match crate::time_zone::Zone::of_station(station_zone.as_deref()) {
+        crate::time_zone::Zone::Named(zone) => zone,
+        crate::time_zone::Zone::Local => chrono_tz::UTC,
+    };
     let opening = matches!(
-        (action, member.role),
-        ("allow", Role::Pending | Role::Blocked) | ("edit", Role::Approved)
+        (action, role),
+        ("allow", Role::Pending | Role::Blocked | Role::Expired) | ("edit", Role::Approved)
     );
     if opening {
-        let mut draft = if member.role == Role::Approved {
+        let mut draft = if matches!(role, Role::Approved | Role::Expired) {
             member.grants.clone().unwrap_or_else(Grants::full)
         } else {
             Grants::guest()
         };
-        if member.role != Role::Approved && stations.len() == 1 {
+        member.term = if role == Role::Expired {
+            draft.expires_at = None;
+            Term::Day
+        } else {
+            Term::Keep
+        };
+        if !matches!(role, Role::Approved | Role::Expired) && stations.len() == 1 {
             draft.stations = Some(BTreeSet::from([stations[0].duid.clone()]));
         }
         member.draft = Some(draft);
@@ -140,6 +196,14 @@ pub(super) async fn edit(
             if !draft.features.remove(feature) {
                 draft.features.insert(*feature);
             }
+        }
+        "term" => {
+            member.term = match arg {
+                "always" => Term::Unlimited,
+                "day" => Term::Day,
+                "evening" => Term::Evening,
+                _ => return vec![(owner, Reply::new("Выберите срок из списка."))],
+            };
         }
         "all" => {
             draft.stations = if draft.stations.is_some() {
@@ -171,6 +235,13 @@ pub(super) async fn edit(
                     Reply::new("Выберите хотя бы один раздел и одну колонку."),
                 )];
             }
+            draft.expires_at = member.term.until(draft.expires_at, zone, Utc::now());
+            if !draft.current() {
+                return vec![(
+                    owner,
+                    Reply::new("Срок уже истёк. Откройте /users и выберите новый срок."),
+                )];
+            }
             let room_names = if draft.stations.is_none() {
                 "все, включая новые".to_string()
             } else {
@@ -187,7 +258,10 @@ pub(super) async fn edit(
                 .map(|(_, _, n)| *n)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let summary = format!("Колонки · {room_names}\nРазделы · {features}");
+            let summary = format!(
+                "Колонки · {room_names}\nРазделы · {features}\nСрок · {}",
+                expiry::label(draft.expires_at, zone)
+            );
             let was_approved = member.role == Role::Approved;
             if member
                 .selected
@@ -229,6 +303,7 @@ pub(super) async fn edit(
             requested,
             id,
             member,
+            zone,
         ),
     )]
 }

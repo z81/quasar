@@ -262,6 +262,7 @@ struct Connection {
     station_zone: Option<String>,
     /// When the management API pushed an audio_play last (a music service resuming)
     audio_play_pushed_at: Option<Instant>,
+    voice_note: Option<(String, std::sync::Weak<crate::connections::VoiceNote>)>,
     /// The station and its connections, for directives scheduled for later:
     /// by then it may talk through another connection
     device_id: String,
@@ -298,6 +299,7 @@ impl Connection {
             unknown_audio_stream: None,
             station_zone: None,
             audio_play_pushed_at: None,
+            voice_note: None,
             device_id,
             connection_id,
             registry,
@@ -338,6 +340,12 @@ impl Connection {
             StationCommand::Event { .. } | StationCommand::Speak { .. } | StationCommand::Utterance { .. } => {
                 tracing::warn!("not pushing an empty text to the station");
                 return;
+            }
+            StationCommand::VoiceNote(note) => {
+                let key = format!("quasar-intercom:{}", Uuid::new_v4());
+                let frame = directives::tts_frame(&key);
+                self.voice_note = Some((key, note));
+                vec![directives::mm_semantic_frame(&frame)]
             }
             StationCommand::Directives { directives } => directives,
             StationCommand::RefreshPlayer => {
@@ -587,7 +595,8 @@ impl Connection {
             endpoint.reason,
             endpoint.text
         );
-        report(self.outbox.asr_result(&endpoint.text, &input.target.reference_message_id));
+        let display_text = self.control.correct_asr(&self.device_id, &endpoint.text);
+        report(self.outbox.asr_result(&display_text, &input.target.reference_message_id));
         self.ended_stream = Some(EndedStream { stream_id, ended_at: Instant::now(), late_audio_bytes: 0 });
         let mut request = self.request(input.target, input.zone);
         request.context = input.context;
@@ -693,6 +702,24 @@ impl Connection {
                     .set_feedback(&request.target.dialog_id, request.feedback.clone());
                 request.live_context = self.context.mcp.live_context();
                 self.spawn_turn(request.answer_utterance(agent, text));
+            }
+            TextInputKind::Tts(key) if key.starts_with("quasar-intercom:") => {
+                let target = target(self.dialog.response_dialog_id(station_dialog_id));
+                let note = self.voice_note.take_if(|(id, _)| *id == key)
+                    .and_then(|(_, weak)| weak.upgrade())
+                    .filter(|n| n.expires_at.is_none_or(|until| until > chrono::Utc::now().timestamp()));
+                if let Some(note) = note {
+                    let sent = self.outbox.voice_response(&target, "", true, false, vec![directives::tts_play_placeholder(None)])
+                        .and_then(|()| {
+                            let stream = self.outbox.open_tts_stream(&target.reference_message_id)?;
+                            for chunk in note.audio.chunks(16_384) { stream.send_audio(chunk)?; }
+                            Ok(())
+                        });
+                    if sent.is_ok() { note.delivered.notify_one(); }
+                    report(sent);
+                } else {
+                    report(self.outbox.empty_response(&target));
+                }
             }
             TextInputKind::Tts(text) => {
                 let mut request = self.request(

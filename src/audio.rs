@@ -49,6 +49,48 @@ pub(crate) enum VoiceFormat {
     M4a,
 }
 
+impl VoiceFormat {
+    pub(crate) fn detect(data: &[u8]) -> Option<Self> {
+        if data.starts_with(b"OggS") {
+            Some(Self::Ogg)
+        } else if data.get(4..8) == Some(b"ftyp") {
+            Some(Self::M4a)
+        } else if data.starts_with(b"ID3")
+            || (data.first() == Some(&0xff) && data.get(1).is_some_and(|b| b & 0xe0 == 0xe0))
+        {
+            Some(Self::Mp3)
+        } else {
+            None
+        }
+    }
+}
+
+fn voice_input_arguments(format: VoiceFormat) -> Vec<String> {
+    match format {
+        VoiceFormat::Ogg => vec!["-protocol_whitelist", "pipe", "-f", "ogg", "-i", "pipe:0"],
+        VoiceFormat::Mp3 => vec!["-protocol_whitelist", "pipe", "-f", "mp3", "-i", "pipe:0"],
+        // M4A may store the sample index after the audio. Allow ffmpeg to seek back
+        // over the size-limited upload after reading that index.
+        VoiceFormat::M4a => vec![
+            "-protocol_whitelist", "cache,pipe", "-read_ahead_limit", "-1",
+            "-f", "mov", "-i", "cache:pipe:0",
+        ],
+    }.into_iter().map(str::to_owned).collect()
+}
+
+/// Encode the recorded voice for the station's native Opus speech channel.
+pub(crate) async fn voice_for_station(data: &[u8], format: VoiceFormat, seconds: u32) -> Result<Vec<u8>> {
+    let mut args = voice_input_arguments(format);
+    args.extend([
+        "-t", &seconds.to_string(), "-map", "0:a:0", "-vn", "-map_metadata", "-1",
+        "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k",
+        "-vbr", "off", "-application", "voip", "-f", "ogg", "pipe:1",
+    ].into_iter().map(str::to_owned));
+    let encoded = run_buffered(&args, data).await?;
+    anyhow::ensure!(encoded.starts_with(b"OggS") && encoded.len() > 160, "empty voice recording");
+    Ok(encoded)
+}
+
 /// Synthesized speech to decode
 #[derive(Clone, Copy, Debug)]
 pub enum Encoded {
@@ -189,16 +231,7 @@ impl Transcoder {
         format: VoiceFormat,
         max_seconds: Option<u32>,
     ) -> Result<(Self, ChildStdin, ChildStdout)> {
-        let mut args: Vec<String> = match format {
-            VoiceFormat::Ogg => vec!["-protocol_whitelist", "pipe", "-f", "ogg", "-i", "pipe:0"],
-            VoiceFormat::Mp3 => vec!["-protocol_whitelist", "pipe", "-f", "mp3", "-i", "pipe:0"],
-            // M4A may store the sample index after the audio. ffmpeg needs to seek back
-            // over the size-limited upload after reading that index.
-            VoiceFormat::M4a => vec![
-                "-protocol_whitelist", "cache,pipe", "-read_ahead_limit", "-1",
-                "-f", "mov", "-i", "cache:pipe:0",
-            ],
-        }.into_iter().map(str::to_owned).collect();
+        let mut args = voice_input_arguments(format);
         if let Some(seconds) = max_seconds {
             args.extend(["-t".into(), seconds.to_string()]);
         }

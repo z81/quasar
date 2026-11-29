@@ -2,7 +2,6 @@ use super::{text, Data, Snapshot};
 use crate::controls::Select;
 use dioxus::prelude::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 #[component]
 pub(super) fn EventFields(
@@ -35,34 +34,7 @@ pub(super) fn EventFields(
         .iter()
         .find(|(_, e)| e.id == entity_id)
         .map(|(_, e)| *e);
-    let mut options = BTreeMap::new();
-    let mut fixed_states = false;
-    if let Some(entity) = current {
-        let known_states: &[&str] = match entity.domain.as_str() {
-            "binary_sensor" | "light" | "switch" | "input_boolean" | "fan" | "humidifier" => {
-                &["off", "on"]
-            }
-            "cover" => &["closed", "opening", "open", "closing"],
-            _ => &[],
-        };
-        fixed_states = !known_states.is_empty();
-        for raw in known_states {
-            options.insert(*raw, entity.state_label(raw));
-        }
-        if !entity.unavailable() {
-            options
-                .entry(entity.state.as_str())
-                .or_insert_with(|| entity.state_label(&entity.state));
-        }
-        // Only the HVAC mode control represents the entity state. Presets and fan modes are attributes.
-        if entity.domain == "climate" {
-            if let Some(mode) = entity.controls.iter().find(|control| control.id == "mode") {
-                for choice in &mode.options {
-                    options.entry(&choice.value).or_insert(&choice.label);
-                }
-            }
-        }
-    }
+    let (fixed_states, options) = current.map(|e| e.target_states()).unwrap_or_default();
     let mut source_options = vec![(String::new(), "Выберите источник".into())];
     if !source.is_empty() && selected.is_none() {
         source_options.push((source.clone(), format!("{source} · недоступен")));

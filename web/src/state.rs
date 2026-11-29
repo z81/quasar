@@ -279,6 +279,8 @@ pub struct Entry {
     pub duid: String,
     pub label: String,
     pub text: String,
+    #[serde(default)]
+    pub recognized_text: Option<String>,
     pub path: String,
     pub body: Value,
     pub status: String,

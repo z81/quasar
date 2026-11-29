@@ -13,6 +13,9 @@ class Engine:
         self.directory = directory
         self.model_name = os.environ.get("STABLE_AUDIO_MODEL", "small-music")
         self.model = None
+        # Written by the asyncio request handler, read by the single music worker.
+        self.speech_until = 0.0
+        self.gpu_checkpoint = None
 
     def load(self):
         import torch
@@ -35,6 +38,22 @@ class Engine:
             self.model = self._load_medium(device)
         else:
             self.model = StableAudioModel.from_pretrained(self.model_name, device=device)
+
+        if device.startswith("cuda"):
+            from stable_audio_3.models.transformer import TransformerBlock
+
+            # Diffusion callbacks alone cannot interrupt a long decoder pass.
+            # Limit queued GPU work to a few blocks in both networks.
+            blocks = [module for module in self.model.model.modules() if isinstance(module, TransformerBlock)]
+            for block in blocks[::4]:
+                block.register_forward_pre_hook(self._before_gpu_block)
+
+    def _before_gpu_block(self, module, inputs):
+        import torch
+
+        torch.cuda.current_stream().synchronize()
+        if self.gpu_checkpoint is not None:
+            self.gpu_checkpoint()
 
     def _load_medium(self, device):
         import torch
@@ -85,12 +104,21 @@ class Engine:
         wav = self.directory / f"{name}.wav"
         mp3 = self.directory / f"{name}.mp3"
         def check_stopped(_step=None):
-            if stopped.is_set():
-                raise InterruptedError("Generation stopped")
+            while True:
+                if stopped.is_set():
+                    raise InterruptedError("Generation stopped")
+                remaining = self.speech_until - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(remaining, 0.05))
 
         check_stopped()
-        audio = self.model.generate(prompt=prompt, duration=duration, steps=8, chunked_decode=True,
-                                    callback=check_stopped)
+        self.gpu_checkpoint = check_stopped
+        try:
+            audio = self.model.generate(prompt=prompt, duration=duration, steps=8, chunked_decode=True,
+                                        callback=check_stopped)
+        finally:
+            self.gpu_checkpoint = None
         check_stopped()
         samples = audio[0].float().cpu().transpose(0, 1).numpy()
         if not np.isfinite(samples).all() or np.max(np.abs(samples)) < 0.00001:

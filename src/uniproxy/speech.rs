@@ -369,6 +369,7 @@ async fn synthesize_whisper(
     started: Instant,
 ) -> Result<Synthesis> {
     if let Some(local) = &context.whisper_tts {
+        let _priority = context.remote.prioritize_speech(context.config.whisper_tts_url.as_deref());
         let speech = local
             .speech_stream(
                 &context.config.whisper_tts_local_model,
@@ -477,6 +478,7 @@ async fn synthesize_local(
 ) -> Result<Synthesis> {
     let config = &context.config;
     let local = context.local_tts.as_ref().context("Локальный синтез речи не настроен")?;
+    let _priority = context.remote.prioritize_speech(config.local_tts_url.as_deref());
     let speech = local.local_speech(&config.local_tts_model, voice, text).await?;
     Ok(forward(speech, pcm, started).await?.labelled(format!("qwen-local:{voice}")))
 }
@@ -519,6 +521,7 @@ fn design_voice_key(instructions: &str) -> (String, i64) {
 /// chunks are cloned from it, so one part never changes speakers.
 async fn prepare_design_voice(context: &UniproxyContext, instruction: &str) -> Result<DesignVoice> {
     let design = context.design_tts.as_ref().context("VoiceDesign не настроен")?;
+    let _priority = context.remote.prioritize_speech(context.config.design_tts_url.as_deref());
     let base = context.local_tts.as_ref().context("Локальный синтез речи не настроен")?;
     let instructions = design_instructions(context, instruction);
     let (name, seed) = design_voice_key(&instructions);
@@ -551,6 +554,7 @@ async fn synthesize_design(
     instruction: &str,
 ) -> Result<Synthesis> {
     let design = context.design_tts.as_ref().context("VoiceDesign не настроен")?;
+    let _priority = context.remote.prioritize_speech(context.config.design_tts_url.as_deref());
     let instructions = design_instructions(context, instruction);
     let speech = design
         .speech_stream(

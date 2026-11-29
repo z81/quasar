@@ -1,3 +1,5 @@
+mod corrections;
+
 use dioxus::prelude::*;
 
 use crate::api;
@@ -7,6 +9,7 @@ use crate::state::{ControlState, Entry, Panel};
 #[component]
 pub fn History(mut state: ControlState, compact: bool) -> Element {
     let mut filter = use_signal(String::new);
+    let mut show_rules = use_signal(|| false);
     let mut confirm_clear = use_signal(|| false);
     let entries = (state.history)();
     let needle = filter().to_lowercase();
@@ -15,8 +18,9 @@ pub fn History(mut state: ControlState, compact: bool) -> Element {
         .filter(|entry| {
             compact
                 || format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
                     entry.text,
+                    entry.recognized_text.as_deref().unwrap_or(""),
                     entry.station,
                     entry.label,
                     entry.response.as_deref().unwrap_or("")
@@ -27,6 +31,9 @@ pub fn History(mut state: ControlState, compact: bool) -> Element {
         .take(if compact { 4 } else { 500 })
         .cloned()
         .collect();
+    if !compact && show_rules() {
+        return rsx! { corrections::Rules { state, onback: move |_| show_rules.set(false) } };
+    }
     rsx! {
         section { class: "history-section", aria_label: "История команд",
             div { class: "history-heading",
@@ -50,6 +57,9 @@ pub fn History(mut state: ControlState, compact: bool) -> Element {
                     input { r#type: "search", aria_label: "Поиск по истории", placeholder: "Найти команду, ответ или колонку…", value: "{filter}", oninput: move |event| filter.set(event.value()) }
                 }
             }
+            if !compact {
+                button { class: "text-button", r#type: "button", onclick: move |_| show_rules.set(true), "Замены распознавания" }
+            }
             if let Some(error) = (state.history_error)() { p { class: "validation-error", role: "status", "История недоступна: {error}" } }
             div { class: "card history-card", aria_live: "polite",
                 if visible.is_empty() {
@@ -68,6 +78,7 @@ pub fn History(mut state: ControlState, compact: bool) -> Element {
 
 #[component]
 fn HistoryRow(state: ControlState, entry: Entry) -> Element {
+    let mut editing = use_signal(|| false);
     let (class, icon, status) = match entry.status.as_str() {
         "queued" => ("pending", "refresh", "В очереди"),
         "running" => ("pending", "refresh", "Обрабатываем"),
@@ -94,6 +105,16 @@ fn HistoryRow(state: ControlState, entry: Entry) -> Element {
             div { class: "entry-content",
                 p { class: "entry-text", if replayable { "{entry.text}" } else { "Голосовая реплика" } }
                 div { class: "entry-meta", span { "{entry.label}" } span { "·" } span { "{station}" } span { "·" } time { datetime: "{entry.created_at}", "{entry.time()}" } }
+                if entry.label == "Голос" && replayable {
+                    if let Some(raw) = entry.recognized_text.as_ref().filter(|raw| *raw != &entry.text) {
+                        small { class:"entry-meta", "Распознано: {raw}" }
+                    }
+                    if editing() {
+                        corrections::Editor { state, entry: entry.clone(), onclose: move |_| editing.set(false) }
+                    } else {
+                        button { class:"text-button", r#type:"button", onclick: move |_| editing.set(true), "Я сказал…" }
+                    }
+                }
                 if let Some(error) = &entry.error { p { class: "entry-error", "{error}" } }
                 if let Some(response) = &entry.response {
                     if !response.trim().is_empty() { crate::pronunciations::Answer { state, text: response.clone() } }

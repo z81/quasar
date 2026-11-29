@@ -208,7 +208,7 @@ async fn prepare(
     let gigastt = config
         .gigastt_url
         .as_ref()
-        .and_then(|_| crate::gigastt::Gigastt::from_config(&config));
+        .and_then(|_| crate::gigastt::Gigastt::from_config(&config, remote.clone()));
     let piper = (config.tts_provider == TtsProvider::Piper)
         .then(|| crate::piper::Piper::from_config(&config))
         .flatten();

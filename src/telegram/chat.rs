@@ -22,6 +22,7 @@ pub(super) async fn send_access_replies(
     for (chat, reply) in replies {
         if Some(i.chat) == s.chat && chat != i.chat {
             ctx.voice_choices.clear(chat);
+            s.intercom.remove(&chat);
             let allowed = access::grants(s, chat).is_some();
             if let Some(p) = s.panels.get_mut(&chat) {
                 if let Some(id) = p.message {
@@ -68,7 +69,27 @@ pub(super) async fn respond(
     grants: &access::Grants,
     original: &str,
     first_pair: bool,
+    recording: Option<super::intercom::Prompt>,
 ) {
+    if let Some(args) = original.strip_prefix("/hanotice ") {
+        let reply = if s.chat == Some(i.chat) && i.callback.is_some() {
+            super::home_notices::respond(ctx, s, args).await
+        } else {
+            Reply::new("Эта кнопка доступна владельцу в сообщении об устройстве.")
+        };
+        send(ctx, &s.token, i.chat, reply).await;
+        return;
+    }
+    if recording.is_some() || super::intercom::handles(s, i, original) {
+        let reply = match super::intercom::handle(ctx, s, i, grants, original, recording).await {
+            Ok(reply) => reply,
+            Err(error) => Some(Reply::new(error)),
+        };
+        if let Some(reply) = reply {
+            send(ctx, &s.token, i.chat, reply).await;
+        }
+        return;
+    }
     let selected = s.selected_for(i.chat).map(str::to_owned);
     let command = match resolve_voice(ctx, s, i, grants, selected.as_deref(), original).await {
         Ok(command) => command,
@@ -98,6 +119,7 @@ pub(super) async fn respond(
     )
     .await;
     if let Some(id) = reply.selected.clone() {
+        s.intercom.remove(&i.chat);
         if Some(i.chat) == s.chat {
             s.selected = Some(id.clone());
         } else if let Some(member) = s.members.get_mut(&i.chat) {

@@ -8,8 +8,17 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
+#[derive(Debug)]
+pub struct VoiceNote {
+    pub audio: Vec<u8>,
+    pub delivered: tokio::sync::Notify,
+    pub expires_at: Option<i64>,
+}
+
 #[derive(Clone, Debug)]
 pub enum StationCommand {
+    /// The sender owns the recording until the receiving station requests the stream.
+    VoiceNote(std::sync::Weak<VoiceNote>),
     RefreshPlayer,
     RefreshSmartHome,
     /// Management command whose result is recorded in persistent history.

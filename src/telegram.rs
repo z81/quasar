@@ -7,6 +7,8 @@ mod commands;
 mod events;
 mod favorites;
 mod home;
+mod intercom;
+mod home_notices;
 mod media;
 mod music;
 mod notifications;
@@ -51,6 +53,7 @@ struct Settings {
     notifications: notifications::Preferences,
     members: std::collections::BTreeMap<i64, access::Member>,
     panels: std::collections::BTreeMap<i64, panel::Panel>,
+    intercom: std::collections::BTreeMap<i64, intercom::Prompt>,
     selected: Option<String>,
     pair: Option<Pair>,
     epoch: String,
@@ -94,6 +97,8 @@ struct Change {
     current_token: Option<String>,
     event: Option<notifications::Event>,
     enabled: Option<bool>,
+    rule: Option<home_notices::Draft>,
+    rule_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +110,9 @@ enum Action {
     Pair,
     Unlink,
     Notification,
+    AddHomeRule,
+    RemoveHomeRule,
+    EnableHomeRule,
 }
 
 pub fn router(
@@ -208,7 +216,7 @@ impl Controller {
 
     fn view(&self, s: &Settings) -> Value {
         json!({"configured":!s.token.is_empty(),"enabled":s.enabled,"linked":s.chat.is_some(),
-            "notifications":s.notifications.view(),"username":s.username,"status":*self.issue.lock().unwrap()})
+            "home_rules":s.notifications.home.view(), "notifications":s.notifications.view(),"username":s.username,"status":*self.issue.lock().unwrap()})
     }
 
     async fn wait(&self, seconds: u64) {
@@ -270,6 +278,15 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
     let mut plain_code = None;
 
     match change.action {
+        Action::AddHomeRule | Action::RemoveHomeRule | Action::EnableHomeRule => {
+            if s.chat.is_none() {
+                return Err(Error(StatusCode::CONFLICT, "Сначала привяжите владельца бота"));
+            }
+            s.notifications.home.change(&ctx.api, change).await?;
+            ctx.store(&old, &s).await?;
+            ctx.notifications_changed.notify_waiters();
+            return Ok(ctx.view(&s));
+        }
         Action::Notification => {
             if s.chat.is_none() {
                 return Err(Error(
@@ -306,6 +323,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
                 s.notifications = Default::default();
                 s.members.clear();
                 s.panels.clear();
+                s.intercom.clear();
                 ctx.voice_choices.clear_all();
                 s.selected = None;
             }
@@ -331,6 +349,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             s.notifications.resume();
         }
         Action::Disable => {
+            s.intercom.clear();
             s.enabled = false;
             s.pair = None;
         }
@@ -349,6 +368,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             plain_code = Some(code);
         }
         Action::Unlink => {
+            s.intercom.clear();
             s.notifications = Default::default();
             s.chat = None;
             s.members.clear();
@@ -495,6 +515,10 @@ async fn process(
         }
         _ => access::Admission::Replies(vec![]),
     };
+    let recording = match (&admission, &input) {
+        (access::Admission::Command, Some(i)) => intercom::claim(&mut s, i),
+        _ => None,
+    };
     ctx.store(&old, &s).await?;
     let Some(i) = input else {
         return Ok(());
@@ -517,6 +541,7 @@ async fn process(
                     &grants,
                     command.as_deref().unwrap_or("/menu"),
                     first_pair,
+                    recording,
                 )
                 .await;
             }

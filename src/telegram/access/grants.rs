@@ -1,6 +1,7 @@
 //! Station and feature permissions, shared by menus and command dispatch.
 use std::collections::BTreeSet;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::automations::model::{Action, Condition, Document};
@@ -25,7 +26,7 @@ impl Feature {
         (Self::Lights, "lights", "Подсветка и дисплей"),
         (Self::Schedule, "schedule", "Расписание"),
         (Self::Home, "home", "Умный дом"),
-        (Self::Assistant, "assistant", "Алиса и погода"),
+        (Self::Assistant, "assistant", "Алиса и погода · интерком"),
         (Self::History, "history", "История реплик"),
         (Self::Diagnostics, "diag", "Диагностика и Bluetooth"),
         (Self::Scenes, "scenes", "Сценарии"),
@@ -37,11 +38,14 @@ pub(in crate::telegram) struct Grants {
     // None is the explicit grant to all current and future stations.
     pub(super) stations: Option<BTreeSet<String>>,
     pub(super) features: BTreeSet<Feature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::telegram) expires_at: Option<i64>,
 }
 
 impl Grants {
     pub(super) fn full() -> Self {
         Self {
+            expires_at: None,
             stations: None,
             features: Feature::ALL
                 .iter()
@@ -52,13 +56,20 @@ impl Grants {
 
     pub(super) fn guest() -> Self {
         Self {
+            expires_at: None,
             stations: Some(BTreeSet::new()),
             features: BTreeSet::from([Feature::Music, Feature::Lights]),
         }
     }
 
+    pub(in crate::telegram) fn current(&self) -> bool {
+        self.expires_at
+            .is_none_or(|until| until > Utc::now().timestamp())
+    }
+
     pub(in crate::telegram) fn station(&self, duid: &str) -> bool {
-        !duid.is_empty()
+        self.current()
+            && !duid.is_empty()
             && duid != "all"
             && self.stations.as_ref().is_none_or(|ids| ids.contains(duid))
     }
@@ -75,6 +86,9 @@ impl Grants {
 
     pub(in crate::telegram) fn command(&self, cmd: &str, args: &str) -> bool {
         use Feature::*;
+        if !self.current() {
+            return false;
+        }
         let (op, rest) = split(args);
         match cmd {
             "/start" | "/menu" | "/sections" | "/panel" | "/pinpanel" | "/help" | "/device"
@@ -87,7 +101,7 @@ impl Grants {
             }
             "/anim" => self.has(Lights) && (op != "widget" || self.has(Home)),
             "/home" => self.has(Home),
-            "/ask" | "/say" | "/weather" => self.has(Assistant),
+            "/intercom" | "/ask" | "/say" | "/weather" => self.has(Assistant),
             "/history" => self.has(History),
             "/scenes" => self.has(Scenes) && (op != "history" || self.has(History)),
             "/station" => {

@@ -1,5 +1,6 @@
 //! Admission to private chats. The owner is established by the web panel's one-time link.
 mod editor;
+mod expiry;
 mod grants;
 pub(super) use grants::Grants;
 
@@ -17,6 +18,7 @@ pub(super) enum Role {
     Pending,
     Approved,
     Blocked,
+    Expired,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -30,6 +32,18 @@ pub(super) struct Member {
     grants: Option<Grants>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<Grants>,
+    #[serde(default)]
+    term: expiry::Term,
+}
+
+impl Member {
+    fn effective_role(&self) -> Role {
+        if self.role == Role::Approved && self.grants.as_ref().is_some_and(|g| !g.current()) {
+            Role::Expired
+        } else {
+            self.role
+        }
+    }
 }
 
 type Members = BTreeMap<i64, Member>;
@@ -45,12 +59,23 @@ fn ticket() -> String {
 
 fn review(id: i64, member: &Member) -> Reply {
     let mut reply = Reply::new(format!("{}\nTelegram ID {}", member.name, id));
-    let actions: &[(&str, &str)] = match member.role {
+    let actions: &[(&str, &str)] = match member.effective_role() {
         Role::Pending => {
             reply.text.insert_str(0, "Заявка на доступ к Quasar\n");
             &[("Одобрить…", "allow"), ("Отклонить", "block")]
         }
-        Role::Approved => &[("Изменить права", "edit"), ("Отозвать доступ", "revoke")],
+        Role::Approved => {
+            let until = member.grants.as_ref().and_then(|g| g.expires_at);
+            reply.text.push_str(&format!(
+                "\nСрок · {}",
+                expiry::label(until, chrono_tz::UTC)
+            ));
+            &[("Изменить права", "edit"), ("Отозвать доступ", "revoke")]
+        }
+        Role::Expired => {
+            reply.text.push_str("\nСрок доступа истёк.");
+            &[("Продлить доступ", "allow")]
+        }
         Role::Blocked => &[("Разрешить доступ", "allow")],
     };
     reply.keyboard.push(
@@ -68,7 +93,13 @@ fn list(members: &Members, category: &str, offset: &str) -> Reply {
         "blocked" => (Role::Blocked, "Без доступа"),
         _ => (Role::Pending, "Заявки на доступ"),
     };
-    let mut group = members.iter().filter(|(_, m)| m.role == role).peekable();
+    let mut group = members
+        .iter()
+        .filter(|(_, m)| {
+            m.effective_role() == role
+                || (role == Role::Blocked && m.effective_role() == Role::Expired)
+        })
+        .peekable();
     let count = group.clone().count();
     let page = offset
         .parse::<usize>()
@@ -104,6 +135,7 @@ async fn manage(
     members: &mut Members,
     owner: i64,
     args: &str,
+    selected: Option<&str>,
 ) -> Vec<(i64, Reply)> {
     let mut words = args.split_whitespace();
     let action = words.next().unwrap_or("pending");
@@ -119,13 +151,13 @@ async fn manage(
     }
     if matches!(
         action,
-        "allow" | "edit" | "page" | "feature" | "st" | "all" | "save" | "cancel"
+        "allow" | "edit" | "page" | "feature" | "st" | "all" | "term" | "save" | "cancel"
     ) {
         let arg = words.next().unwrap_or("");
         let page = words.next().unwrap_or("");
-        return editor::edit(api, owner, id, member, action, arg, page).await;
+        return editor::edit(api, owner, id, member, action, arg, page, selected).await;
     }
-    let notice = match (action, member.role) {
+    let notice = match (action, member.effective_role()) {
         ("block", Role::Pending) => "Владелец отклонил заявку.",
         ("revoke", Role::Approved) => "Владелец отозвал доступ к колонке.",
         _ => return vec![(owner, Reply::new("Действие недоступно. Откройте /users."))],
@@ -145,7 +177,7 @@ pub(super) fn grants(settings: &Settings, chat: i64) -> Option<Grants> {
         return Some(Grants::full());
     }
     let member = settings.members.get(&chat)?;
-    (settings.chat.is_some() && member.role == Role::Approved)
+    (settings.chat.is_some() && member.effective_role() == Role::Approved)
         .then(|| member.grants.clone().unwrap_or_else(Grants::full))
 }
 
@@ -165,7 +197,14 @@ pub(super) async fn admit(
         .unwrap_or((command, ""));
     if chat == owner {
         return if cmd == "/users" {
-            let mut replies = manage(api, &mut settings.members, owner, args).await;
+            let mut replies = manage(
+                api,
+                &mut settings.members,
+                owner,
+                args,
+                settings.selected.as_deref(),
+            )
+            .await;
             if args.is_empty() {
                 if let (Some(username), Some((_, menu))) = (&settings.username, replies.first_mut())
                 {
@@ -179,7 +218,12 @@ pub(super) async fn admit(
             Admission::Command
         };
     }
-    match settings.members.get(&chat).map(|m| m.role) {
+    let role = settings.members.get(&chat).map(Member::effective_role);
+    match role {
+        Some(Role::Expired) if callback || cmd != "/start" => Admission::Replies(vec![(
+            chat,
+            Reply::new("Срок доступа истёк. Отправьте /start, чтобы попросить доступ снова."),
+        )]),
         Some(Role::Approved) if cmd == "/users" => Admission::Replies(vec![(
             chat,
             Reply::new("Управлять доступом может владелец бота."),
@@ -193,9 +237,9 @@ pub(super) async fn admit(
             chat,
             Reply::new("Доступ к этому боту закрыт владельцем."),
         )]),
-        Some(_) => Admission::Replies(vec![]),
+        Some(Role::Pending | Role::Blocked) => Admission::Replies(vec![]),
         None if callback => Admission::Replies(vec![]),
-        None => {
+        None | Some(Role::Expired) => {
             // Bound the number of unanswered requests without evicting existing grants or denials.
             if settings
                 .members
@@ -209,6 +253,10 @@ pub(super) async fn admit(
                     Reply::new("У владельца много открытых заявок. Попробуйте позже."),
                 )]);
             }
+            if role == Some(Role::Expired) {
+                settings.panels.remove(&chat);
+                settings.intercom.remove(&chat);
+            }
             let member = Member {
                 name,
                 role: Role::Pending,
@@ -216,6 +264,7 @@ pub(super) async fn admit(
                 selected: None,
                 grants: None,
                 draft: None,
+                term: expiry::Term::default(),
             };
             let invitation = review(chat, &member);
             settings.members.insert(chat, member);

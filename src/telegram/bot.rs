@@ -49,6 +49,8 @@ pub(super) struct Input<'a> {
     sender: &'a Value,
     pub text: &'a str,
     file: Option<&'a Value>,
+    pub reply_to: Option<i64>,
+    pub intercom_reply: bool,
     pub voice: Option<&'a Value>,
     pub callback: Option<&'a str>,
 }
@@ -110,6 +112,9 @@ impl Update {
         }
         Some(Input {
             chat,
+            reply_to: message["reply_to_message"]["message_id"].as_i64(),
+            intercom_reply: message["reply_to_message"]["from"]["is_bot"] == true
+                && message["reply_to_message"]["text"].as_str().is_some_and(|text| text.starts_with(super::intercom::PROMPT)),
             sender,
             text,
             callback,
@@ -376,6 +381,11 @@ impl Bot {
             .collect();
         json!({"chat_id":chat,"text": reply.text.chars().take(4096).collect::<String>(),
               "reply_markup":{"inline_keyboard":keyboard}})
+    }
+
+    pub async fn prompt_voice(&self, token: &str, chat: i64, text: &str) -> Result<i64, Failure> {
+        let result = self.request(token, "sendMessage", json!({"chat_id":chat,"text":text,"reply_markup":{"force_reply":true}}), 9).await?;
+        result["message_id"].as_i64().filter(|id| *id > 0).ok_or_else(|| Failure::new(0, None))
     }
 
     pub async fn send(

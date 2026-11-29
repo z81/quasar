@@ -1,3 +1,5 @@
+mod home_rules;
+
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use serde::Deserialize;
@@ -15,6 +17,8 @@ struct Bot {
     username: Option<String>,
     #[serde(default)]
     notifications: Notifications,
+    #[serde(default)]
+    home_rules: Vec<home_rules::Rule>,
     status: Option<String>,
 }
 
@@ -202,6 +206,10 @@ fn BotSettings(state: ControlState) -> Element {
                     }
                 }
             }
+        }
+        if info.linked {
+            home_rules::HomeRules { state, rules: info.home_rules, disabled: controls_disabled,
+                submit: move |payload| submit.call(payload) }
         }
         if !info.configured || replacing() {
             form { class: "telegram-token-form", onsubmit: move |e| {

@@ -40,6 +40,9 @@ pub struct Entity {
     pub name: String,
     pub domain: String,
     pub state: String,
+    /// HA changes this timestamp only on a state transition, even across dashboard polls.
+    #[serde(skip)]
+    pub last_changed: Option<chrono::DateTime<chrono::Utc>>,
     pub device_class: Option<String>,
     pub unit: Option<String>,
     pub category: Option<String>,
@@ -143,6 +146,7 @@ fn entity(
         name,
         domain,
         state: string(&state["state"]).unwrap_or_else(|| "unknown".into()),
+        last_changed: state["last_changed"].as_str().and_then(|at| at.parse().ok()),
         device_class: string(&attrs["device_class"]),
         unit: string(&attrs["unit_of_measurement"]),
         category,

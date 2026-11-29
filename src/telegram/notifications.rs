@@ -27,6 +27,7 @@ pub(super) struct Preferences {
     alarms: Option<i64>,
     timers: Option<i64>,
     music: Option<i64>,
+    pub(super) home: super::home_notices::Rules,
     seen: BTreeMap<String, i64>,
     retry_at: i64,
 }
@@ -56,6 +57,7 @@ impl Preferences {
     }
 
     pub fn resume(&mut self) {
+        self.home.resume();
         for active in [&mut self.alarms, &mut self.timers, &mut self.music]
             .into_iter()
             .flatten()
@@ -91,7 +93,7 @@ fn timestamp(value: &str) -> Option<i64> {
 }
 
 pub(super) async fn run(ctx: Arc<Controller>) {
-    tokio::join!(watch(&ctx, false), watch(&ctx, true));
+    tokio::join!(watch(&ctx, false), watch(&ctx, true), super::home_notices::watch(&ctx));
 }
 
 async fn watch(ctx: &Controller, music: bool) {

@@ -104,8 +104,8 @@ impl RemoteServers {
 
     pub(crate) fn audio_library_client(&self) -> &reqwest::Client { &self.client }
 
-    /// Forward the configured Stable Audio token only to its own library.
-    pub(crate) fn generated_library_url(&self, duid: &str, path: &str) -> Option<reqwest::Url> {
+    /// Keep the bridge token on the same configured service.
+    fn audio_bridge_url(&self, path: &str) -> Option<reqwest::Url> {
         let owner = self
             .owners
             .read()
@@ -113,8 +113,37 @@ impl RemoteServers {
             .get("generated_music_library")?
             .clone();
         let base = reqwest::Url::parse(&owner).ok()?;
-        let mut url = base.join(&format!("library/{path}")).ok()?;
+        let mut url = base.join(path).ok()?;
         url.set_query(base.query());
+        Some(url)
+    }
+
+    /// A short renewable lease lets the music worker yield between GPU steps.
+    /// Dropping the sender ends renewal, including if a recording is cancelled.
+    pub(crate) fn prioritize_speech(&self, speech_url: Option<&str>) -> Option<tokio::sync::oneshot::Sender<()>> {
+        use std::time::Duration;
+
+        let endpoint = self.audio_bridge_url("library/speech-priority")?;
+        let speech = reqwest::Url::parse(speech_url?).ok()?;
+        if speech.host_str() != endpoint.host_str() { return None; }
+
+        let client = self.client.clone();
+        let (guard, mut released) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let renew = async {
+                loop {
+                    let result = client.post(endpoint.clone()).timeout(Duration::from_millis(450)).send().await;
+                    if result.is_ok_and(|res| res.status().is_client_error()) { break; }
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+            };
+            tokio::select! { _ = &mut released => {}, _ = renew => {} }
+        });
+        Some(guard)
+    }
+
+    pub(crate) fn generated_library_url(&self, duid: &str, path: &str) -> Option<reqwest::Url> {
+        let mut url = self.audio_bridge_url(&format!("library/{path}"))?;
         url.query_pairs_mut().append_pair("duid", duid);
         Some(url)
     }

@@ -431,6 +431,13 @@ async def health(request: Request):
     return {"ready": bridge.ready, "error": bridge.error}
 
 
+@app.post("/library/speech-priority", status_code=204, response_class=Response)
+async def speech_priority(request: Request):
+    # Leases from multiple stations may overlap. An interrupted caller expires on its own.
+    request.app.state.bridge.engine.speech_until = time.monotonic() + 1.5
+    return Response(status_code=204)
+
+
 @app.get("/functions")
 async def functions():
     prompt = {"type": "string", "description": "Music description in English: genre, mood, instruments, tempo. Translate the user's request into English."}

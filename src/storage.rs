@@ -126,6 +126,28 @@ impl Storage {
         Ok(())
     }
 
+    /// Commit a transcript edit and its optional station dictionary together.
+    pub async fn set_control_pair(
+        &self, first: (&str, &Value), second: (&str, &Value),
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Memory { control, .. } => {
+                let mut values = control.lock().await;
+                for (key, value) in [first, second] {
+                    values.insert(key.to_owned(), value.clone());
+                }
+            }
+            Self::Postgres(client) => {
+                client.execute(
+                    "INSERT INTO alice_control (key,value) VALUES ($1,$2),($3,$4)
+                     ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+                    &[&first.0, first.1, &second.0, second.1],
+                ).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn insert_control_value(&self, key: &str, value: &Value) -> anyhow::Result<bool> {
         match self {
             Self::Memory { control, .. } => {

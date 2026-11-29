@@ -245,7 +245,13 @@ class Bridge:
                 if version != session.style_revision:
                     path.unlink(missing_ok=True)
                     continue
-                session.queue.append(Clip(path, prompt, session.duration, path.stem))
+                clip = Clip(path, prompt, session.duration, path.stem)
+                session.queue.append(clip)
+                if not session.radio:
+                    try:
+                        self.library.remember_generation(session.duid, clip)
+                    except (OSError, sqlite3.Error):
+                        log.warning("Could not retain the generated track for replay", exc_info=True)
                 session.error = None
                 session.generated += 1
                 session.generation_seconds = elapsed
@@ -467,7 +473,10 @@ async def call(request: Request):
     if not isinstance(arguments, dict):
         raise HTTPException(422, "Некорректные параметры")
     if name == "generated_music_status":
-        return bridge.status(duid)
+        status = bridge.status(duid)
+        if arguments.get("recent_generations") is True:
+            status["recent_generations"] = bridge.library.recent_generations(duid)
+        return status
     async with bridge.commands.setdefault(duid, asyncio.Lock()):
         try:
             return await command(bridge, duid, name, arguments)
@@ -510,6 +519,9 @@ async def command(bridge, duid, name, arguments):
                 if initial:
                     session.queue.append(initial)
                 session.changed.set()
+        return bridge.status(duid)
+    if name == "save_generated_track" and "preview_id" in arguments:
+        bridge.library.collect_generation(duid, text(arguments["preview_id"], "ID трека", 32))
         return bridge.status(duid)
     if name == "save_generated_track":
         clip = session and (session.current or next(iter(session.queue), None))

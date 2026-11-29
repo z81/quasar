@@ -26,6 +26,8 @@ struct ActiveRun {
     id: String,
     cancel: Arc<AtomicBool>,
     telegram_allowed: bool,
+    scenario_id: String,
+    revision: u64,
 }
 
 pub(crate) struct AutomationState {
@@ -118,13 +120,13 @@ impl AutomationState {
             .map_err(|e| e.to_string())
             .map(Option::unwrap_or_default)
     }
-    pub(crate) async fn current_run(&self, duid: &str) -> Option<String> {
+    pub(crate) async fn current_run(&self, duid: &str) -> Option<(String, String, u64)> {
         self.running
             .lock()
             .await
             .get(duid)
             .filter(|run| run.telegram_allowed)
-            .map(|run| run.id.clone())
+            .map(|run| (run.id.clone(), run.scenario_id.clone(), run.revision))
     }
 
     pub(crate) async fn stop_run(&self, duid: &str, expected: Option<&str>) -> bool {

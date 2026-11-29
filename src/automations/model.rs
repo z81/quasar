@@ -172,6 +172,10 @@ fn days(value: &[u8]) -> bool {
 impl Document {
     /// Follow every branch and nested scenario before exposing an executable action.
     pub(crate) fn telegram_allowed(&self, id: &str) -> bool {
+        self.telegram_allowed_by(id, |_| true)
+    }
+
+    pub(crate) fn telegram_allowed_by(&self, id: &str, permit: impl Fn(&Action) -> bool) -> bool {
         let mut pending = vec![id];
         let mut seen = HashSet::new();
         while let Some(id) = pending.pop() {
@@ -182,6 +186,9 @@ impl Document {
                 return false;
             };
             for node in &scenario.nodes {
+                if !permit(&node.action) {
+                    return false;
+                }
                 match &node.action {
                     Action::Command { .. } => return false,
                     Action::Scenario { scenario_id } => pending.push(scenario_id),

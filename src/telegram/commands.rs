@@ -22,6 +22,7 @@ pub(super) struct Attachment {
 }
 
 pub(super) struct Reply {
+    pub home: bool,
     pub attachment: Option<Attachment>,
     pub text: String,
     pub keyboard: Vec<Vec<Button>>,
@@ -33,6 +34,7 @@ impl Reply {
     pub(super) fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            home: false,
             keyboard: vec![],
             attachment: None,
             selected: None,
@@ -51,6 +53,8 @@ impl Reply {
 
 pub(super) const MENU: &[(&str, &str)] = &[
     ("menu", "Открыть пульт"),
+    ("shortcuts", "Настроить быстрые кнопки"),
+    ("voice", "Как отправить голосовую команду"),
     ("station", "Состояние колонки, диагностика, звуки и голоса"),
     ("anim", "Дисплей, кольцо и логотип"),
     ("home", "Комнаты и устройства умного дома"),
@@ -110,8 +114,12 @@ pub(super) fn split(input: &str) -> (&str, &str) {
         .map_or((input.trim(), ""), |(a, b)| (a, b.trim()))
 }
 
-fn station_key(station: &StationSummary) -> String {
-    hex::encode(&Sha256::digest(station.duid.as_bytes())[..8])
+pub(super) fn station_key(station: &StationSummary) -> String {
+    station_id_key(&station.duid)
+}
+
+pub(super) fn station_id_key(duid: &str) -> String {
+    hex::encode(&Sha256::digest(duid.as_bytes())[..8])
 }
 
 pub(super) fn page_number(input: &str, total: usize) -> Option<usize> {
@@ -174,60 +182,96 @@ fn devices(
     reply
 }
 
+fn sections(help: bool, grants: &super::access::Grants) -> Reply {
+    let mut reply = if help {
+        let lines = MENU
+            .iter()
+            .filter(|(cmd, _)| grants.command(&format!("/{cmd}"), ""))
+            .map(|(cmd, desc)| format!("/{cmd} — {desc}"))
+            .collect::<Vec<_>>();
+        Reply::new(lines.join("\n"))
+    } else {
+        Reply::new("Разделы пульта")
+    };
+    reply.row(&[("Музыка", "/music"), ("Дисплей и свет", "/anim")]);
+    reply.row(&[("Умный дом", "/home"), ("Сценарии", "/scenes")]);
+    reply.row(&[
+        ("Таймеры", "/timers"),
+        ("Будильники", "/alarms"),
+        ("Напоминания", "/reminders"),
+    ]);
+    reply.row(&[
+        ("Погода", "/weather"),
+        ("История", "/history"),
+        ("Алиса", "/ask"),
+    ]);
+    reply.row(&[
+        ("Колонки", "/devices"),
+        ("Диагностика", "/station"),
+        ("Плеер", "/status"),
+    ]);
+    reply.row(&[
+        ("Избранное", "/favorites"),
+        ("Голосовые", "/voice"),
+        ("Справка", "/help"),
+    ]);
+    reply.row(&[("‹ Пульт", "/menu")]);
+    filter(&mut reply, grants);
+    reply
+}
+
+fn filter(reply: &mut Reply, grants: &super::access::Grants) {
+    for row in &mut reply.keyboard {
+        row.retain(|(_, data)| grants.button(data));
+    }
+    reply.keyboard.retain(|r| !r.is_empty());
+}
+
+pub(super) fn bind(reply: &mut Reply, key: &str, prefix: char, grants: &super::access::Grants) {
+    filter(reply, grants);
+    for (_, data) in reply.keyboard.iter_mut().flatten() {
+        if !matches!(
+            split(data).0,
+            "/menu" | "/sections" | "/help" | "/devices" | "/pinpanel"
+        ) {
+            *data = format!("{prefix}{key} {data}");
+        }
+    }
+}
+
 pub(super) async fn handle(
-    api: &ApiState,
-    automations: &std::sync::Arc<crate::automations::AutomationState>,
+    ctx: &super::Controller,
+    grants: &super::access::Grants,
+    panel: &mut super::panel::Panel,
     selected: Option<&str>,
     text: &str,
     upload: Option<super::bot::BookUpload<'_>>,
+    in_panel: bool,
 ) -> Reply {
-    let (button_station, text) = match text.strip_prefix('~') {
+    let api = &ctx.api;
+    let prefix = if text.starts_with('!') { '!' } else { '~' };
+    let (button_station, text) = match text.strip_prefix(['~', '!']) {
         Some(tagged) => {
-            let (key, command) = split(tagged);
-            (Some(key), command)
+            let (key, cmd) = split(tagged);
+            (Some(key), cmd)
         }
         None => (None, text),
     };
     let (cmd, args) = split(text);
-    if matches!(cmd, "/help" | "/start" | "/menu") {
-        let lines = MENU
-            .iter()
-            .map(|(command, description)| format!("/{command} — {description}"))
-            .collect::<Vec<_>>();
-        let mut reply = if cmd == "/help" {
-            Reply::new(lines.join("\n"))
-        } else {
-            Reply::new("Пульт Quasar")
-        };
-        reply.row(&[("Музыка", "/music"), ("Дисплей и свет", "/anim")]);
-        reply.row(&[("Умный дом", "/home"), ("Сценарии", "/scenes")]);
-        reply.row(&[
-            ("Таймеры", "/timers"),
-            ("Будильники", "/alarms"),
-            ("Напоминания", "/reminders"),
-        ]);
-        reply.row(&[
-            ("Погода", "/weather"),
-            ("История", "/history"),
-            ("Алиса", "/ask"),
-        ]);
-        reply.row(&[
-            ("Колонки", "/devices"),
-            ("Диагностика", "/station"),
-            ("Плеер", "/status"),
-        ]);
-        reply.row(&[("Избранное", "/favorites"), ("Справка", "/help")]);
-        return reply;
+    if !grants.command(cmd, args) {
+        return Reply::new("Эта команда недоступна с вашими правами.");
+    }
+    if matches!(cmd, "/sections" | "/help") {
+        return sections(cmd == "/help", grants);
     }
     let mut stations = match api.storage.list().await {
         Ok(stations) => stations,
         Err(_) => return Reply::new("Хранилище колонок временно недоступно"),
     };
-    // "all" is a broadcast target in the management API, never an individual station.
-    stations.retain(|s| !s.duid.is_empty() && s.duid != "all");
+    stations.retain(|s| grants.station(&s.duid));
     stations.sort_by(|a, b| a.duid.cmp(&b.duid));
     if stations.is_empty() {
-        return Reply::new("В Quasar пока нет зарегистрированных колонок");
+        return Reply::new("Нет доступных колонок.");
     }
     if cmd == "/devices" || cmd == "/device" && args.is_empty() {
         return devices(api, &stations, selected, args);
@@ -248,25 +292,42 @@ pub(super) async fn handle(
         reply.row(&[("Управление", "/status")]);
         return reply;
     }
-    let station = if let Some(id) = selected {
-        stations.iter().find(|s| s.duid == id)
-    } else if stations.len() == 1 {
-        stations.first()
+
+    let station = if prefix == '!' {
+        stations
+            .iter()
+            .find(|s| Some(station_key(s).as_str()) == button_station)
     } else {
-        None
+        super::panel::selected(&stations, selected, grants)
     };
     let Some(station) = station else {
-        return devices(api, &stations, selected, "");
+        return if prefix == '!' {
+            Reply::new("Колонка больше недоступна.")
+        } else {
+            devices(api, &stations, selected, "")
+        };
     };
     let key = station_key(station);
     if button_station.is_some_and(|id| id != key) {
-        let mut reply = Reply::new(format!(
-            "Сейчас выбрана «{}». Откройте её управление.",
+        let mut r = Reply::new(format!(
+            "Сейчас выбрана «{}». Откройте её пульт.",
             station.name
         ));
-        reply.row(&[("Управление", "/status"), ("Колонки", "/devices")]);
-        return reply;
+        r.row(&[("Мой пульт", "/menu")]);
+        return r;
     }
+    let from_home = in_panel && panel.home;
+    let is_shortcut = cmd == "/quick" && split(args).0 == "run";
+    let pin_command;
+    let (cmd, args) = if is_shortcut {
+        let Some(value) = panel.shortcut(split(args).1, &station.duid, grants) else {
+            return Reply::new("Эта быстрая кнопка недоступна.");
+        };
+        pin_command = value.to_owned();
+        split(&pin_command)
+    } else {
+        (cmd, args)
+    };
     let saved;
     let (cmd, args) = if cmd == "/fav" {
         let Some(action) = super::favorites::get(api, &station.duid, args).await else {
@@ -277,25 +338,87 @@ pub(super) async fn handle(
     } else {
         (cmd, args)
     };
-    let result = if cmd == "/book" {
-        match upload {
-            Some(upload) => upload.import(api, &station.duid, args).await.map(Reply::new),
-            None => Ok(Reply::new("Отправьте аудиокнигу файлом с подписью /book Название. Размер файла для Telegram — до 20 МБ.")),
+    if !grants.command(cmd, args) {
+        return Reply::new("Владелец ограничил доступ к этому действию.");
+    }
+    let action_result = match cmd {
+        "/menu" | "/start" | "/panel" | "/pinpanel" => {
+            Ok(super::panel::home(api, station, grants, panel).await)
         }
-    } else {
-        station_command(api, automations, station, cmd, args).await
+        "/quick" | "/shortcuts" => panel.customize(args, &station.duid, grants),
+        "/book" => match upload {
+            Some(upload) => upload
+                .import(api, &station.duid, args)
+                .await
+                .map(Reply::new),
+            None => Ok(Reply::new(concat!(
+                "Отправьте аудиокнигу файлом с подписью /book Название. ",
+                "Размер файла для Telegram — до 20 МБ."
+            ))),
+        },
+        "/panelvol" => adjust_volume(ctx, station, grants, args).await,
+        _ => station_command(api, &ctx.automations, station, cmd, args, grants).await,
     };
-    let mut reply = match result {
-        Ok(reply) => reply,
-        Err(message) => Reply::new(message),
-    };
+    let mut reply = action_result.unwrap_or_else(Reply::new);
+    if from_home
+        && (is_shortcut
+            || matches!(
+                cmd,
+                "/play" | "/pause" | "/previous" | "/next" | "/panelvol"
+            ))
+    {
+        let mut home = super::panel::home(api, station, grants, panel).await;
+        home.text.push_str("\n\n");
+        home.text.push_str(&reply.text);
+        reply = home;
+    }
     if reply.keyboard.is_empty() {
-        reply.row(&[("Управление", "/status"), ("Команды", "/help")]);
+        reply.row(&[("Пульт", "/menu"), ("Разделы", "/sections")]);
     }
-    for (_, data) in reply.keyboard.iter_mut().flatten() {
-        *data = format!("~{key} {data}");
+    if in_panel && !reply.home {
+        if !matches!(cmd, "/quick" | "/shortcuts") {
+            panel.capture(&mut reply, &station.duid, grants);
+        }
+        if !reply.keyboard.iter().flatten().any(|(_, v)| v == "/menu") {
+            reply.row(&[("‹ Пульт", "/menu")]);
+        }
     }
+    bind(&mut reply, &key, prefix, grants);
     reply
+}
+
+async fn adjust_volume(
+    ctx: &super::Controller,
+    station: &StationSummary,
+    grants: &super::access::Grants,
+    step: &str,
+) -> Result<Reply, String> {
+    let delta = match step {
+        "+5" => 5,
+        "-5" => -5,
+        _ => return Err("Выберите шаг громкости на пульте.".into()),
+    };
+    let current = player::status(
+        &ctx.api.registry,
+        &ctx.api.runtime.snapshot().remote,
+        &station.duid,
+    )
+    .await;
+    let volume = current
+        .volume
+        .filter(|_| current.connected)
+        .ok_or("Уровень громкости сейчас неизвестен.")?;
+    let target = (i16::from(volume) + delta).clamp(0, 100);
+    station_command(
+        &ctx.api,
+        &ctx.automations,
+        station,
+        "/volume",
+        &target.to_string(),
+        grants,
+    )
+    .await?;
+    Ok(Reply::new(format!("Запрошена громкость {target}%.")))
 }
 
 async fn station_command(
@@ -304,12 +427,17 @@ async fn station_command(
     station: &StationSummary,
     cmd: &str,
     args: &str,
+    grants: &super::access::Grants,
 ) -> Result<Reply, String> {
     let id = &station.duid;
     match cmd {
-        "/favorites" => super::favorites::list(api, id, args).await,
+        "/favorites" => super::favorites::list(api, id, args, grants).await,
+        "/voice" => Ok(Reply::new(concat!(
+            "Отправьте голосовое в этот чат. Можно сказать «пауза», «громкость тридцать процентов» ",
+            "или «включи джаз на кухне». Для музыки без выбранного источника появятся две кнопки."
+        ))),
         "/station" => super::station::handle(api, station, args).await,
-        "/scenes" => super::scenes::handle(automations, station, args).await,
+        "/scenes" => super::scenes::handle(automations, station, args, grants).await,
         "/anim" => super::animations::handle(api, station, args).await,
         "/home" => super::home::handle(api, station, args).await,
         "/music" => super::media::handle(api, station, args).await,

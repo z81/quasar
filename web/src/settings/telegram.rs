@@ -13,7 +13,16 @@ struct Bot {
     enabled: bool,
     linked: bool,
     username: Option<String>,
+    #[serde(default)]
+    notifications: Notifications,
     status: Option<String>,
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq)]
+struct Notifications {
+    alarms: bool,
+    timers: bool,
+    music: bool,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +183,24 @@ fn BotSettings(state: ControlState) -> Element {
                 }
             } else {
                 p { class: "form-help", "Включите бота, чтобы привязать личный чат." }
+            }
+        }
+        if info.linked {
+            h3 { "Уведомления владельцу" }
+            for (event, label, enabled) in [
+                ("alarms", "Будильник сработал", info.notifications.alarms),
+                ("timers", "Таймер закончился", info.notifications.timers),
+                ("music", "Трек сгенерирован", info.notifications.music),
+            ] {
+                label { class: "toggle-field", key: "{event}",
+                    span { "{label}" }
+                    input { r#type: "checkbox", checked: enabled, disabled: controls_disabled,
+                        onclick: move |e| {
+                            e.prevent_default();
+                            submit.call(json!({"action":"notification","event":event,"enabled":!enabled}));
+                        }
+                    }
+                }
             }
         }
         if !info.configured || replacing() {

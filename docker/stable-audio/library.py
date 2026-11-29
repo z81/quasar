@@ -41,6 +41,12 @@ class Library:
                 aired_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
                 PRIMARY KEY(station,id)
             );
+            CREATE TABLE IF NOT EXISTS generated_previews(
+                station TEXT NOT NULL, id TEXT NOT NULL, prompt TEXT NOT NULL,
+                duration INTEGER NOT NULL, audio BLOB NOT NULL,
+                ready_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                PRIMARY KEY(station,id)
+            );
             CREATE TABLE IF NOT EXISTS membership(
                 station TEXT NOT NULL, playlist TEXT NOT NULL,
                 track TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -74,6 +80,26 @@ class Library:
             self.db.execute("""DELETE FROM recent_radio WHERE station=? AND rowid NOT IN (
                 SELECT rowid FROM recent_radio WHERE station=? ORDER BY rowid DESC LIMIT 5)""", (station, station))
 
+    def remember_generation(self, station, clip):
+        with self.db:
+            self.db.execute("INSERT INTO generated_previews(station,id,prompt,duration,audio) VALUES(?,?,?,?,?)",
+                            (station, clip.id, clip.prompt, clip.duration, clip.path.read_bytes()))
+            self.db.execute("""DELETE FROM generated_previews WHERE station=? AND rowid NOT IN (
+                SELECT rowid FROM generated_previews WHERE station=? ORDER BY rowid DESC LIMIT 5)""", (station, station))
+
+    def recent_generations(self, station):
+        return [dict(row) for row in self.db.execute(
+            "SELECT id,prompt,duration,ready_at FROM generated_previews WHERE station=? ORDER BY rowid",
+            (station,))]
+
+    def collect_generation(self, station, track_id):
+        if self.db.execute("SELECT 1 FROM tracks WHERE station=? AND id=?", (station, track_id)).fetchone():
+            return
+        row = self.db.execute("SELECT * FROM generated_previews WHERE station=? AND id=?", (station, track_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Этот трек больше не доступен в последних генерациях")
+        self._save_row(station, row, f"{row['prompt'][:72]} · {row['id'][:8]}")
+
     def keep_recent(self, station, track_id, current, title):
         if track_id is not None:
             row = self.db.execute("SELECT * FROM recent_radio WHERE station=? AND id=?", (station, track_id)).fetchone()
@@ -83,6 +109,9 @@ class Library:
         if row is None:
             raise HTTPException(404, "Предыдущего фрагмента радио пока нет")
         title = text(title, "Название трека") if title is not None else f"Радио · {row['aired_at'][:19].replace('T', ' ')} UTC"
+        self._save_row(station, row, title)
+
+    def _save_row(self, station, row, title):
         try:
             with self.db:
                 self.db.execute("""INSERT INTO tracks(id,station,title,prompt,duration,audio)
@@ -109,7 +138,8 @@ class Library:
         return row
 
     def audio(self, station, track_id):
-        row = self.db.execute("SELECT audio FROM tracks WHERE station=? AND id=?", (station, track_id)).fetchone()
+        row = self.db.execute("""SELECT audio FROM tracks WHERE station=?1 AND id=?2 UNION ALL
+            SELECT audio FROM generated_previews WHERE station=?1 AND id=?2 LIMIT 1""", (station, track_id)).fetchone()
         if row is None:
             raise HTTPException(404, "Трек не найден")
         return row["audio"]

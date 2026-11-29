@@ -131,6 +131,13 @@ impl Scheduler {
         });
     }
 
+    pub(crate) async fn active_rings(&self) -> Result<Vec<Schedule>> {
+        let (_, doc) = self.read().await?;
+        Ok(doc.entries.into_iter().map(|entry| entry.schedule)
+            .filter(|s| s.active_run_id.is_some() && matches!(s.status.as_str(), "sent" | "ringing"))
+            .collect())
+    }
+
     pub async fn list(&self, duid: &str) -> Result<Vec<Schedule>> {
         Ok(self
             .list_all(duid)

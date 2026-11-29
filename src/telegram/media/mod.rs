@@ -44,7 +44,7 @@ fn button(caption: impl Into<String>, args: impl AsRef<str>) -> (String, String)
 
 // Audio services assign each item a 16-byte hex ID. Pack it so chapter and
 // playlist callbacks fit Telegram's 64-byte limit including the station tag.
-fn item_key(id: &str) -> Option<String> {
+pub(super) fn item_key(id: &str) -> Option<String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     (id.len() == 32)
         .then(|| hex::decode(id).ok())

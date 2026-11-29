@@ -266,6 +266,8 @@ pub(super) async fn launch_document(
             id: id.clone(),
             cancel: cancel.clone(),
             telegram_allowed: document.telegram_allowed(&scenario_id),
+            scenario_id: scenario_id.clone(),
+            revision: document.revision,
         },
     );
     drop(running);

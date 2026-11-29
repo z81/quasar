@@ -22,6 +22,7 @@ pub(super) async fn handle(
     state: &Arc<AutomationState>,
     station: &StationSummary,
     args: &str,
+    grants: &super::access::Grants,
 ) -> Result<Reply, String> {
     let duid = &station.duid;
     let document = state
@@ -31,6 +32,10 @@ pub(super) async fn handle(
     let version = document.revision.to_string();
     let scene_key = |id: &str| key(&["scene", duid, &version, id]);
     let run_key = |id: &str| key(&["run", duid, id]);
+    let visible_run = |(_, scenario, revision): &(String, String, u64)| {
+        grants.all_scene_steps()
+            || (*revision == document.revision && grants.scene(&document, scenario))
+    };
     let words: Vec<_> = args.split_whitespace().collect();
     let stale = "Список изменился. Откройте /scenes заново.";
     let mut reply = match words.as_slice() {
@@ -38,7 +43,7 @@ pub(super) async fn handle(
             let scenes: Vec<_> = document
                 .scenarios
                 .iter()
-                .filter(|s| document.telegram_allowed(&s.id))
+                .filter(|s| grants.scene(&document, &s.id))
                 .collect();
             let n = page_number(words.get(1).copied().unwrap_or(""), scenes.len()).ok_or(stale)?;
             let mut reply = Reply::new(if scenes.is_empty() {
@@ -59,7 +64,7 @@ pub(super) async fn handle(
             let scene = document
                 .scenarios
                 .iter()
-                .find(|s| scene_key(&s.id) == *k && document.telegram_allowed(&s.id))
+                .find(|s| scene_key(&s.id) == *k && grants.scene(&document, &s.id))
                 .ok_or(stale)?;
             if *op == "open" {
                 let mut reply = Reply::new(format!(
@@ -72,7 +77,9 @@ pub(super) async fn handle(
                 reply
             } else {
                 let id = scene.id.clone();
-                let run = state.launch_from_telegram(duid, document, &id).await?;
+                let run = state
+                    .launch_from_telegram(duid, document.clone(), &id)
+                    .await?;
                 let mut reply = Reply::new("Сценарий запущен.");
                 reply.row(&[(
                     "Остановить выполнение",
@@ -86,6 +93,10 @@ pub(super) async fn handle(
                 .history(duid)
                 .await
                 .map_err(|_| "Не удалось прочитать историю.")?;
+            let history: Vec<_> = history
+                .into_iter()
+                .filter(|run| grants.all_scene_steps() || grants.scene(&document, &run.scenario_id))
+                .collect();
             let n = page_number(words.get(1).copied().unwrap_or(""), history.len()).ok_or(stale)?;
             let mut reply = Reply::new(if history.is_empty() {
                 "История запусков пуста."
@@ -116,6 +127,8 @@ pub(super) async fn handle(
             let run = state
                 .current_run(duid)
                 .await
+                .filter(visible_run)
+                .map(|(id, _, _)| id)
                 .filter(|id| run_key(id) == *k)
                 .ok_or("Этот запуск уже завершён.")?;
             if !state.stop_run(duid, Some(&run)).await {
@@ -126,7 +139,7 @@ pub(super) async fn handle(
         _ => return Err(stale.into()),
     };
     if !matches!(words.as_slice(), ["run" | "stop", _]) {
-        if let Some(run) = state.current_run(duid).await {
+        if let Some((run, _, _)) = state.current_run(duid).await.filter(visible_run) {
             reply.row(&[(
                 "Остановить текущий запуск",
                 &format!("/scenes stop {}", run_key(&run)),

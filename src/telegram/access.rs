@@ -1,4 +1,10 @@
 //! Admission to private chats. The owner is established by the web panel's one-time link.
+mod editor;
+mod grants;
+pub(super) use grants::Grants;
+
+use crate::api::ApiState;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +25,11 @@ pub(super) struct Member {
     role: Role,
     ticket: String,
     pub selected: Option<String>,
+    // Missing in the original format: previously approved members retain all operational access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grants: Option<Grants>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<Grants>,
 }
 
 type Members = BTreeMap<i64, Member>;
@@ -29,7 +40,7 @@ pub(super) enum Admission {
 }
 
 fn ticket() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+    URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes())
 }
 
 fn review(id: i64, member: &Member) -> Reply {
@@ -37,9 +48,9 @@ fn review(id: i64, member: &Member) -> Reply {
     let actions: &[(&str, &str)] = match member.role {
         Role::Pending => {
             reply.text.insert_str(0, "Заявка на доступ к Quasar\n");
-            &[("Одобрить", "allow"), ("Отклонить", "block")]
+            &[("Одобрить…", "allow"), ("Отклонить", "block")]
         }
-        Role::Approved => &[("Отозвать доступ", "revoke")],
+        Role::Approved => &[("Изменить права", "edit"), ("Отозвать доступ", "revoke")],
         Role::Blocked => &[("Разрешить доступ", "allow")],
     };
     reply.keyboard.push(
@@ -88,7 +99,12 @@ fn list(members: &Members, category: &str, offset: &str) -> Reply {
     reply
 }
 
-fn manage(members: &mut Members, owner: i64, args: &str) -> Vec<(i64, Reply)> {
+async fn manage(
+    api: &ApiState,
+    members: &mut Members,
+    owner: i64,
+    args: &str,
+) -> Vec<(i64, Reply)> {
     let mut words = args.split_whitespace();
     let action = words.next().unwrap_or("pending");
     let arg = words.next().unwrap_or_default();
@@ -101,34 +117,41 @@ fn manage(members: &mut Members, owner: i64, args: &str) -> Vec<(i64, Reply)> {
     if action == "view" {
         return vec![(owner, review(id, member))];
     }
-    let (role, notice) = match (action, member.role) {
-        ("allow", Role::Pending | Role::Blocked) => (
-            Role::Approved,
-            "Доступ одобрен. Откройте /menu для управления колонкой.",
-        ),
-        ("block", Role::Pending) => (Role::Blocked, "Владелец отклонил заявку."),
-        ("revoke", Role::Approved) => (Role::Blocked, "Владелец отозвал доступ к колонке."),
+    if matches!(
+        action,
+        "allow" | "edit" | "page" | "feature" | "st" | "all" | "save" | "cancel"
+    ) {
+        let arg = words.next().unwrap_or("");
+        let page = words.next().unwrap_or("");
+        return editor::edit(api, owner, id, member, action, arg, page).await;
+    }
+    let notice = match (action, member.role) {
+        ("block", Role::Pending) => "Владелец отклонил заявку.",
+        ("revoke", Role::Approved) => "Владелец отозвал доступ к колонке.",
         _ => return vec![(owner, Reply::new("Действие недоступно. Откройте /users."))],
     };
-    member.role = role;
+    member.role = Role::Blocked;
+    member.grants = None;
+    member.draft = None;
     member.ticket = ticket();
     member.selected = None;
-    let mut answer = Reply::new(format!(
-        "{} · {}\n{}",
-        member.name,
-        id,
-        if role == Role::Approved {
-            "Доступ открыт"
-        } else {
-            "Доступ закрыт"
-        }
-    ));
+    let mut answer = Reply::new(format!("{} · {id}\nДоступ закрыт", member.name));
     answer.row(&[("Управление доступом", "/users")]);
     vec![(owner, answer), (id, Reply::new(notice))]
 }
 
-pub(super) fn admit(
+pub(super) fn grants(settings: &Settings, chat: i64) -> Option<Grants> {
+    if settings.chat == Some(chat) {
+        return Some(Grants::full());
+    }
+    let member = settings.members.get(&chat)?;
+    (settings.chat.is_some() && member.role == Role::Approved)
+        .then(|| member.grants.clone().unwrap_or_else(Grants::full))
+}
+
+pub(super) async fn admit(
     settings: &mut Settings,
+    api: &ApiState,
     chat: i64,
     name: String,
     command: &str,
@@ -142,7 +165,7 @@ pub(super) fn admit(
         .unwrap_or((command, ""));
     if chat == owner {
         return if cmd == "/users" {
-            let mut replies = manage(&mut settings.members, owner, args);
+            let mut replies = manage(api, &mut settings.members, owner, args).await;
             if args.is_empty() {
                 if let (Some(username), Some((_, menu))) = (&settings.username, replies.first_mut())
                 {
@@ -191,6 +214,8 @@ pub(super) fn admit(
                 role: Role::Pending,
                 ticket: ticket(),
                 selected: None,
+                grants: None,
+                draft: None,
             };
             let invitation = review(chat, &member);
             settings.members.insert(chat, member);

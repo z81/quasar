@@ -243,7 +243,15 @@ pub(super) async fn handle(api: &ApiState, duid: &str, args: &str) -> Result<Rep
             }
             r
         }
-        "mp3" => {
+        "collect" => {
+            let id = item_id(key)?;
+            invoke(api, duid, "save_generated_track", json!({"preview_id":id})).await?;
+            let mut r = Reply::new("Трек сохранён в вашей библиотеке.");
+            r.keyboard
+                .push(vec![ai_button("Открыть трек", "track", key)]);
+            r
+        }
+        "mp3" | "listen" => {
             let id = item_id(key)?;
             let bytes = api
                 .runtime
@@ -252,13 +260,22 @@ pub(super) async fn handle(api: &ApiState, duid: &str, args: &str) -> Result<Rep
                 .generated_track_audio(duid, &id)
                 .await
                 .ok_or("Аудиофайл недоступен.")?;
-            let mut r = Reply::new("Сохранённый трек");
+            let mut r = Reply::new(if cmd == "listen" {
+                "Ваш сгенерированный трек"
+            } else {
+                "Сохранённый трек"
+            });
             r.attachment = Some(super::super::commands::Attachment {
                 filename: format!("quasar-{id}.mp3"),
                 mime: "audio/mpeg".into(),
                 bytes,
             });
-            r.keyboard.push(vec![ai_button("‹ К треку", "track", key)]);
+            if cmd == "listen" {
+                r.keyboard
+                    .push(vec![ai_button("Сохранить в библиотеку", "collect", key)]);
+            } else {
+                r.keyboard.push(vec![ai_button("‹ К треку", "track", key)]);
+            }
             r
         }
         "edit" | "+" | "-" | "add" => {

@@ -30,7 +30,12 @@ fn action(value: &Value, duid: &str) -> Option<(&'static str, String)> {
     }
 }
 
-pub(super) async fn list(api: &ApiState, duid: &str, args: &str) -> Result<Reply, String> {
+pub(super) async fn list(
+    api: &ApiState,
+    duid: &str,
+    args: &str,
+    grants: &super::access::Grants,
+) -> Result<Reply, String> {
     let entries = api
         .control
         .storage
@@ -40,9 +45,10 @@ pub(super) async fn list(api: &ApiState, duid: &str, args: &str) -> Result<Reply
     let entries: Vec<_> = entries
         .iter()
         .filter_map(|v| {
-            Some((
+            let (cmd, args) = action(v, duid)?;
+            grants.command(cmd, &args).then_some((
                 v,
-                action(v, duid)?.0,
+                cmd,
                 uuid::Uuid::parse_str(v["id"].as_str()?).ok()?,
             ))
         })

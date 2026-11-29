@@ -11,13 +11,18 @@ pub(super) struct Bot(Client);
 
 #[derive(Clone, Copy)]
 pub(super) struct Failure {
+    pub edit_missing: bool,
+    not_modified: bool,
     pub message: &'static str,
     pub retry: u64,
+    pub rate_limit: Option<u64>,
 }
 
 impl Failure {
     fn new(code: u64, retry: Option<u64>) -> Self {
         Self {
+            edit_missing: false,
+            not_modified: false,
             message: match code {
                 401 | 404 => "Telegram не принял токен. Проверьте его в BotFather.",
                 409 => "Telegram уже получает команды через webhook или другой экземпляр бота.",
@@ -25,6 +30,7 @@ impl Failure {
                 _ => "Telegram сейчас недоступен. Проверьте подключение сервера.",
             },
             retry: retry.unwrap_or(5).max(1),
+            rate_limit: (code == 429).then(|| retry.unwrap_or(5).max(1)),
         }
     }
 }
@@ -43,6 +49,7 @@ pub(super) struct Input<'a> {
     sender: &'a Value,
     pub text: &'a str,
     file: Option<&'a Value>,
+    pub voice: Option<&'a Value>,
     pub callback: Option<&'a str>,
 }
 
@@ -76,21 +83,22 @@ impl Update {
             )
         } else {
             let message = self.message.as_ref()?;
+            if message.get("pinned_message").is_some() {
+                return None;
+            }
             let age = chrono::Utc::now()
                 .timestamp()
                 .saturating_sub(message["date"].as_i64()?);
             if age < 0 || (!recovering && age > 120) {
                 return None;
             }
-            (
-                message,
-                &message["from"],
-                message["text"]
-                    .as_str()
-                    .or_else(|| message["caption"].as_str())
-                    .unwrap_or("/menu"),
-                None,
-            )
+            // A forwarded voice note can carry someone else's command in its caption.
+            let text = if message["voice"].is_object() {
+                "/voice"
+            } else {
+                message["text"].as_str().or_else(|| message["caption"].as_str()).unwrap_or("/menu")
+            };
+            (message, &message["from"], text, None)
         };
         let chat = message["chat"]["id"].as_i64()?;
         if message["chat"]["type"] != "private"
@@ -105,6 +113,11 @@ impl Update {
             sender,
             text,
             callback,
+            voice: if callback.is_none() {
+                message.get("voice")
+            } else {
+                None
+            },
             file: if callback.is_some() {
                 None
             } else {
@@ -134,16 +147,32 @@ impl BookUpload<'_> {
             .and_then(|s| s.rsplit(['/', '\\']).next())
             .filter(|n| !n.is_empty() && n.len() <= 255 && !n.chars().any(char::is_control))
             .ok_or("У файла нет допустимого имени.")?;
-        let id = self.file["file_id"].as_str().ok_or("Файл недоступен.")?;
-        if self.file["file_size"].as_u64().is_some_and(|s| s > LIMIT) {
+        let bytes = self
+            .bot
+            .file_bytes(self.token, self.file, LIMIT, too_large)
+            .await?;
+        crate::spoken::import_book(api, duid, name, title, bytes).await?;
+        Ok("Аудиокнига добавлена. Откройте /music books.".into())
+    }
+}
+
+impl Bot {
+    pub(super) async fn file_bytes(
+        &self,
+        token: &str,
+        file: &Value,
+        limit: u64,
+        too_large: &str,
+    ) -> Result<Vec<u8>, String> {
+        let id = file["file_id"].as_str().ok_or("Файл недоступен.")?;
+        if file["file_size"].as_u64().is_some_and(|s| s > limit) {
             return Err(too_large.into());
         }
         let meta = self
-            .bot
-            .request(self.token, "getFile", json!({"file_id":id}), 9)
+            .request(token, "getFile", json!({"file_id":id}), 9)
             .await
             .map_err(|e| e.message)?;
-        if meta["file_size"].as_u64().is_some_and(|s| s > LIMIT) {
+        if meta["file_size"].as_u64().is_some_and(|s| s > limit) {
             return Err(too_large.into());
         }
         let path = meta["file_path"]
@@ -159,9 +188,8 @@ impl BookUpload<'_> {
             })
             .ok_or("Telegram не вернул файл.")?;
         let mut response = self
-            .bot
             .0
-            .get(format!("{ENDPOINT}/file/bot{}/{path}", self.token))
+            .get(format!("{ENDPOINT}/file/bot{token}/{path}"))
             .timeout(Duration::from_secs(25))
             .send()
             .await
@@ -173,17 +201,14 @@ impl BookUpload<'_> {
             .await
             .map_err(|_| "Загрузка файла прервалась.")?
         {
-            if (bytes.len() + chunk.len()) as u64 > LIMIT {
+            if (bytes.len() + chunk.len()) as u64 > limit {
                 return Err(too_large.into());
             }
             bytes.extend_from_slice(&chunk);
         }
-        crate::spoken::import_book(api, duid, name, title, bytes).await?;
-        Ok("Аудиокнига добавлена. Откройте /music books.".into())
+        Ok(bytes)
     }
-}
 
-impl Bot {
     pub fn upload<'a>(&'a self, token: &'a str, input: &Input<'a>) -> Option<BookUpload<'a>> {
         input.file.map(|file| BookUpload {
             bot: self,
@@ -227,10 +252,17 @@ impl Bot {
             .await
             .map_err(|_| Failure::new(code, None))?;
         if result["ok"] != true {
-            return Err(Failure::new(
+            let mut error = Failure::new(
                 result["error_code"].as_u64().unwrap_or(code),
                 result["parameters"]["retry_after"].as_u64(),
-            ));
+            );
+            let description = result["description"].as_str().unwrap_or("");
+            if code == 400 {
+                error.not_modified = description.contains("message is not modified");
+                error.edit_missing = description.contains("message to edit not found")
+                    || description.contains("message can't be edited");
+            }
+            return Err(error);
         }
         Ok(result["result"].clone())
     }
@@ -296,27 +328,64 @@ impl Bot {
             .await;
     }
 
+    pub async fn edit(
+        &self,
+        token: &str,
+        chat: i64,
+        message: i64,
+        reply: &super::commands::Reply,
+    ) -> Result<(), Failure> {
+        let mut body = Self::text_message(chat, reply);
+        body["message_id"] = json!(message);
+        match self.request(token, "editMessageText", body, 9).await {
+            Err(e) if e.not_modified => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+
+    pub async fn pin(
+        &self,
+        token: &str,
+        chat: i64,
+        message: i64,
+        pin: bool,
+    ) -> Result<(), Failure> {
+        let (method, body) = if pin {
+            (
+                "pinChatMessage",
+                json!({"chat_id":chat,"message_id":message,"disable_notification":true}),
+            )
+        } else {
+            (
+                "unpinChatMessage",
+                json!({"chat_id":chat,"message_id":message}),
+            )
+        };
+        self.request(token, method, body, 9).await.map(|_| ())
+    }
+
+    fn text_message(chat: i64, reply: &super::commands::Reply) -> Value {
+        let keyboard: Vec<Vec<_>> = reply
+            .keyboard
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(text, data)| json!({"text":text,"callback_data":data}))
+                    .collect()
+            })
+            .collect();
+        json!({"chat_id":chat,"text": reply.text.chars().take(4096).collect::<String>(),
+              "reply_markup":{"inline_keyboard":keyboard}})
+    }
+
     pub async fn send(
         &self,
         token: &str,
         chat: i64,
         reply: super::commands::Reply,
-    ) -> Result<(), Failure> {
-        let mut body =
-            json!({"chat_id":chat,"text":reply.text.chars().take(4096).collect::<String>()});
-        if !reply.keyboard.is_empty() {
-            let rows: Vec<Vec<_>> = reply
-                .keyboard
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|(text, data)| json!({"text":text,"callback_data":data}))
-                        .collect()
-                })
-                .collect();
-            body["reply_markup"] = json!({"inline_keyboard":rows});
-        }
-        if let Some(file) = reply.attachment {
+    ) -> Result<i64, Failure> {
+        let body = Self::text_message(chat, &reply);
+        let result = if let Some(file) = reply.attachment {
             let (method, field) = if file.mime == "audio/mpeg" {
                 ("sendAudio", "audio")
             } else {
@@ -341,10 +410,21 @@ impl Bot {
                 .send()
                 .await
                 .map_err(|_| Failure::new(0, None))?;
-            return Self::decode(response).await.map(|_| ());
-        }
-        self.request(token, "sendMessage", body, 9)
-            .await
-            .map(|_| ())
+            Self::decode(response).await?
+        } else {
+            self.request(token, "sendMessage", body, 9).await?
+        };
+        result["message_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| Failure::new(0, None))
+    }
+}
+
+impl Update {
+    pub(super) fn callback_message_id(&self) -> Option<i64> {
+        self.callback_query.as_ref()?["message"]["message_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
     }
 }

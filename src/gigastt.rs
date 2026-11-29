@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::audio::Transcoder;
+use crate::audio::{Transcoder, VoiceFormat};
 use crate::config::{Config, EndOfSpeech, SttProvider};
 
 /// The PCM rate sent to gigastt: GigaAM's own, so the server resamples nothing
@@ -139,6 +139,10 @@ impl Gigastt {
 
     /// Starts recognizing one voice input; dropping the handle stops it
     pub fn start(&self) -> Recognition {
+        self.start_with_format(VoiceFormat::Ogg, None)
+    }
+
+    pub(crate) fn start_with_format(&self, format: VoiceFormat, max_seconds: Option<u32>) -> Recognition {
         let (audio, audio_receiver) = mpsc::unbounded_channel();
         let (result, result_receiver) = oneshot::channel();
         let (cancel, cancelled) = oneshot::channel();
@@ -153,7 +157,7 @@ impl Gigastt {
         // ends on its own: at the transcript, a failure, or a cancellation
         // (then within CLOSE_TIMEOUT)
         tokio::spawn(async move {
-            let outcome = gigastt.session(audio_receiver, endpoints, cancelled).await;
+            let outcome = gigastt.session(audio_receiver, endpoints, cancelled, format, max_seconds).await;
             if let Err(error) = &outcome {
                 tracing::debug!("gigastt session ended: {error:#}");
             }
@@ -260,9 +264,11 @@ impl Gigastt {
         audio: mpsc::UnboundedReceiver<Bytes>,
         endpoints: Option<mpsc::UnboundedSender<Endpoint>>,
         cancelled: oneshot::Receiver<()>,
+        format: VoiceFormat,
+        max_seconds: Option<u32>,
     ) -> Result<Transcript> {
         // the decoder starts at once: the speech is decoded while the session is set up
-        let (decoder, ogg_input, pcm_output) = Transcoder::ogg_to_pcm()?;
+        let (decoder, ogg_input, pcm_output) = Transcoder::voice_to_pcm(format, max_seconds)?;
         let mut socket = None;
         let outcome = tokio::select! {
             outcome = self.recognize(audio, ogg_input, pcm_output, endpoints, &mut socket) => outcome,

@@ -41,12 +41,12 @@ fn pcm_to_ogg_arguments(sample_rate: u32) -> Vec<String> {
     .collect()
 }
 
-/// The station's OGG/Opus -> 16 kHz mono PCM16, decoded as it arrives
-fn ogg_to_pcm_arguments() -> Vec<String> {
-    ["-f", "ogg", "-i", "pipe:0", "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1"]
-        .iter()
-        .map(ToString::to_string)
-        .collect()
+/// Containers used by station capture and Telegram voice notes.
+#[derive(Clone, Copy)]
+pub(crate) enum VoiceFormat {
+    Ogg,
+    Mp3,
+    M4a,
 }
 
 /// Synthesized speech to decode
@@ -184,9 +184,30 @@ impl Transcoder {
         Self::spawn(&pcm_to_ogg_arguments(sample_rate))
     }
 
-    /// The station's OGG/Opus in, 16 kHz mono PCM16 out
-    pub fn ogg_to_pcm() -> Result<(Self, ChildStdin, ChildStdout)> {
-        Self::spawn(&ogg_to_pcm_arguments())
+    /// Decode a voice recording to GigaAM's 16 kHz mono PCM16.
+    pub(crate) fn voice_to_pcm(
+        format: VoiceFormat,
+        max_seconds: Option<u32>,
+    ) -> Result<(Self, ChildStdin, ChildStdout)> {
+        let mut args: Vec<String> = match format {
+            VoiceFormat::Ogg => vec!["-protocol_whitelist", "pipe", "-f", "ogg", "-i", "pipe:0"],
+            VoiceFormat::Mp3 => vec!["-protocol_whitelist", "pipe", "-f", "mp3", "-i", "pipe:0"],
+            // M4A may store the sample index after the audio. ffmpeg needs to seek back
+            // over the size-limited upload after reading that index.
+            VoiceFormat::M4a => vec![
+                "-protocol_whitelist", "cache,pipe", "-read_ahead_limit", "-1",
+                "-f", "mov", "-i", "cache:pipe:0",
+            ],
+        }.into_iter().map(str::to_owned).collect();
+        if let Some(seconds) = max_seconds {
+            args.extend(["-t".into(), seconds.to_string()]);
+        }
+        args.extend(
+            ["-vn", "-f", "s16le", "-ar", "16000", "-ac", "1", "pipe:1"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        Self::spawn(&args)
     }
 
     /// One synthesized answer in, mono PCM16 at `sample_rate` out

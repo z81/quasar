@@ -156,6 +156,22 @@ pub(super) async fn handle(api: &ApiState, duid: &str, args: &str) -> Result<Rep
     if cmd.is_empty() {
         return status(api, duid).await;
     }
+    // Voice playback uses the same validated track action as a tap in search results.
+    let found_uri;
+    let (cmd, rest) = if cmd == "findplay" {
+        if rest.is_empty() || rest.len() > 800 {
+            return Err("Назовите исполнителя или трек Spotify.".into());
+        }
+        let results = read(api, duid, "search", Some(("q", rest))).await?;
+        found_uri = array(&results, "tracks")
+            .iter()
+            .find_map(|item| track_id(field(item, "uri")).ok())
+            .ok_or("Spotify не нашёл подходящих треков.")?
+            .to_owned();
+        ("play", found_uri.as_str())
+    } else {
+        (cmd, rest)
+    };
     let mut reply = match cmd {
         "search" if rest.is_empty() => Reply::new(
             "Введите исполнителя или название, например /music spotify search Molchat Doma",

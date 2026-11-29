@@ -42,11 +42,12 @@ fn key(duid: &str) -> String {
 }
 
 pub(crate) async fn load(storage: &Storage, duid: &str) -> anyhow::Result<MusicSource> {
+    Ok(explicit(storage, duid).await?.unwrap_or_default())
+}
+
+pub(crate) async fn explicit(storage: &Storage, duid: &str) -> anyhow::Result<Option<MusicSource>> {
     let value = storage.get_control_value(&key(duid)).await?;
-    Ok(value
-        .map(serde_json::from_value)
-        .transpose()?
-        .unwrap_or_default())
+    Ok(value.map(serde_json::from_value).transpose()?)
 }
 
 pub(super) async fn read(

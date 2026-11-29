@@ -2,15 +2,19 @@
 mod access;
 mod animations;
 mod bot;
+mod chat;
 mod commands;
 mod events;
 mod favorites;
 mod home;
 mod media;
 mod music;
+mod notifications;
 mod overview;
+mod panel;
 mod scenes;
 mod station;
+mod voice;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -44,12 +48,24 @@ struct Settings {
     username: Option<String>,
     enabled: bool,
     chat: Option<i64>,
+    notifications: notifications::Preferences,
     members: std::collections::BTreeMap<i64, access::Member>,
+    panels: std::collections::BTreeMap<i64, panel::Panel>,
     selected: Option<String>,
     pair: Option<Pair>,
     epoch: String,
     offset: i64,
     updated: i64,
+}
+
+impl Settings {
+    fn selected_for(&self, chat: i64) -> Option<&str> {
+        if self.chat == Some(chat) {
+            self.selected.as_deref()
+        } else {
+            self.members.get(&chat).and_then(|m| m.selected.as_deref())
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,11 +75,13 @@ struct Pair {
 }
 
 struct Controller {
+    voice_choices: voice::Choices,
     automations: Arc<crate::automations::AutomationState>,
     api: Arc<ApiState>,
     auth: Arc<AuthManager>,
     bot: Bot,
     edits: AsyncMutex<()>,
+    notifications_changed: Notify,
     changed: Notify,
     issue: Mutex<Option<&'static str>>,
 }
@@ -74,6 +92,8 @@ struct Change {
     action: Action,
     token: Option<String>,
     current_token: Option<String>,
+    event: Option<notifications::Event>,
+    enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +104,7 @@ enum Action {
     Disable,
     Pair,
     Unlink,
+    Notification,
 }
 
 pub fn router(
@@ -92,15 +113,19 @@ pub fn router(
     automations: Arc<crate::automations::AutomationState>,
 ) -> Router {
     let state = Arc::new(Controller {
+        voice_choices: Default::default(),
         automations,
         api,
         auth,
         bot: Bot::new(),
         edits: Default::default(),
+        notifications_changed: Notify::new(),
         changed: Notify::new(),
         issue: Mutex::new(None),
     });
     tokio::spawn(poll(state.clone()));
+    tokio::spawn(panel::refresh_loop(state.clone()));
+    tokio::spawn(notifications::run(state.clone()));
     Router::new()
         .route("/settings/telegram", get(settings).post(change))
         .layer(axum::middleware::from_fn(
@@ -183,7 +208,7 @@ impl Controller {
 
     fn view(&self, s: &Settings) -> Value {
         json!({"configured":!s.token.is_empty(),"enabled":s.enabled,"linked":s.chat.is_some(),
-            "username":s.username,"status":*self.issue.lock().unwrap()})
+            "notifications":s.notifications.view(),"username":s.username,"status":*self.issue.lock().unwrap()})
     }
 
     async fn wait(&self, seconds: u64) {
@@ -245,6 +270,24 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
     let mut plain_code = None;
 
     match change.action {
+        Action::Notification => {
+            if s.chat.is_none() {
+                return Err(Error(
+                    StatusCode::CONFLICT,
+                    "Сначала привяжите владельца бота",
+                ));
+            }
+            let (Some(event), Some(enabled)) = (change.event, change.enabled) else {
+                return Err(Error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Выберите тип уведомления",
+                ));
+            };
+            s.notifications.set(event, enabled);
+            ctx.store(&old, &s).await?;
+            ctx.notifications_changed.notify_waiters();
+            return Ok(ctx.view(&s));
+        }
         Action::Configure => {
             let token = change.token.as_deref().unwrap_or_default().trim();
             if !valid_token(token) {
@@ -260,7 +303,10 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             let offset = ctx.bot.clear_queue(token).await?;
             if s.token != token {
                 s.chat = None;
+                s.notifications = Default::default();
                 s.members.clear();
+                s.panels.clear();
+                ctx.voice_choices.clear_all();
                 s.selected = None;
             }
             s.token = token.to_owned();
@@ -268,6 +314,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             s.offset = offset;
             s.updated = Utc::now().timestamp();
             s.enabled = true;
+            s.notifications.resume();
             s.pair = None;
         }
         Action::Enable => {
@@ -281,6 +328,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             s.offset = ctx.bot.clear_queue(&s.token).await?;
             s.updated = Utc::now().timestamp();
             s.enabled = true;
+            s.notifications.resume();
         }
         Action::Disable => {
             s.enabled = false;
@@ -301,8 +349,11 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             plain_code = Some(code);
         }
         Action::Unlink => {
+            s.notifications = Default::default();
             s.chat = None;
             s.members.clear();
+            s.panels.clear();
+            ctx.voice_choices.clear_all();
             s.selected = None;
             s.pair = None;
         }
@@ -311,6 +362,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
     ctx.store(&old, &s).await?;
     *ctx.issue.lock().unwrap() = None;
     ctx.changed.notify_one();
+    ctx.notifications_changed.notify_waiters();
     let mut view = ctx.view(&s);
     if let Some(code) = plain_code {
         view["pair_code"] = json!(code);
@@ -413,6 +465,7 @@ async fn process(
     let mut command = input
         .as_ref()
         .and_then(|i| addressed(i.text, s.username.as_deref()));
+    let mut first_pair = false;
     if let (Some(i), Some(text)) = (&input, &command) {
         if s.chat.is_none()
             && i.callback.is_none()
@@ -422,6 +475,7 @@ async fn process(
                 })
             })
         {
+            first_pair = true;
             s.chat = Some(i.chat);
             s.pair = None;
             command = Some("/start".into());
@@ -429,7 +483,15 @@ async fn process(
     }
     let admission = match (&input, &command) {
         (Some(i), Some(text)) => {
-            access::admit(&mut s, i.chat, i.display_name(), text, i.callback.is_some())
+            access::admit(
+                &mut s,
+                &ctx.api,
+                i.chat,
+                i.display_name(),
+                text,
+                i.callback.is_some(),
+            )
+            .await
         }
         _ => access::Admission::Replies(vec![]),
     };
@@ -440,43 +502,28 @@ async fn process(
     if let Some(id) = i.callback {
         ctx.bot.ack(&s.token, id).await;
     }
-    let replies = match admission {
-        access::Admission::Replies(replies) => replies,
+    let claimed = Some(json!(&s));
+    match admission {
+        access::Admission::Replies(replies) => {
+            chat::send_access_replies(ctx, &mut s, &i, update.callback_message_id(), replies).await
+        }
         access::Admission::Command => {
-            let owner = Some(i.chat) == s.chat;
-            let selected = if owner {
-                s.selected.as_deref()
-            } else {
-                s.members.get(&i.chat).and_then(|m| m.selected.as_deref())
-            };
-            let command = command.as_deref().unwrap_or("/menu");
-            let mut reply = commands::handle(
-                &ctx.api,
-                &ctx.automations,
-                selected,
-                command,
-                ctx.bot.upload(&s.token, &i),
-            )
-            .await;
-            if owner && matches!(command, "/start" | "/help" | "/menu") {
-                reply.row(&[("Доступ пользователей", "/users")]);
+            if let Some(grants) = access::grants(&s, i.chat) {
+                chat::respond(
+                    ctx,
+                    &mut s,
+                    &i,
+                    update.callback_message_id(),
+                    &grants,
+                    command.as_deref().unwrap_or("/menu"),
+                    first_pair,
+                )
+                .await;
             }
-            if let Some(selected) = &reply.selected {
-                let claimed = Some(json!(s));
-                if owner {
-                    s.selected = Some(selected.clone());
-                } else if let Some(member) = s.members.get_mut(&i.chat) {
-                    member.selected = Some(selected.clone());
-                }
-                ctx.store(&claimed, &s).await?;
-            }
-            vec![(i.chat, reply)]
         }
-    };
-    for (chat, reply) in replies {
-        if let Err(e) = ctx.bot.send(&s.token, chat, reply).await {
-            *ctx.issue.lock().unwrap() = Some(e.message);
-        }
+    }
+    if claimed != Some(json!(&s)) {
+        ctx.store(&claimed, &s).await?;
     }
     Ok(())
 }

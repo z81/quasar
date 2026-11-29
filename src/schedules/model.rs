@@ -8,6 +8,40 @@ pub enum Kind {
     Timer,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicSource {
+    Generated,
+    Spotify,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleMusic {
+    pub source: MusicSource,
+    pub track_id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlarmVolume {
+    pub start: u8,
+    pub target: u8,
+    pub ramp_seconds: u16,
+}
+
+impl AlarmVolume {
+    pub fn validate(self) -> Result<()> {
+        if self.target > 100 || self.start > self.target || self.ramp_seconds > 300 {
+            return Err(ScheduleError::Invalid(
+                "Громкость должна нарастать в пределах 0–100%, длительность — от 0 до 300 секунд".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Kind {
     pub fn rings(self) -> bool {
         matches!(self, Self::Alarm | Self::Timer)
@@ -34,6 +68,10 @@ pub struct Input {
     pub title: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<ScheduleMusic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<AlarmVolume>,
     pub time: String,
     #[serde(default)]
     pub date: Option<String>,
@@ -55,6 +93,10 @@ pub struct Schedule {
     pub kind: Kind,
     pub title: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<ScheduleMusic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<AlarmVolume>,
     pub time: String,
     pub date: Option<String>,
     pub weekdays: Vec<u8>,
@@ -65,6 +107,9 @@ pub struct Schedule {
     pub status: String,
     pub last_error: Option<String>,
     pub active_run_id: Option<String>,
+    /// None selects the native channel for an active occurrence, including a fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_music: Option<MusicSource>,
     pub ringing_until: Option<String>,
     pub snoozed_until: Option<String>,
     #[serde(default)]
@@ -81,6 +126,8 @@ impl Schedule {
             kind: self.kind,
             title: self.title.clone(),
             text: self.text.clone(),
+            music: self.music.clone(),
+            volume: self.volume,
             time: self.time.clone(),
             date: self.date.clone(),
             weekdays: self.weekdays.clone(),
@@ -147,9 +194,19 @@ impl Entry {
 pub(super) struct Cleanup {
     pub duid: String,
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<MusicSource>,
     pub stop_channel: bool,
     pub claim: Option<Claim>,
     pub retry_at: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct VolumeBackup {
+    pub run_id: String,
+    pub previous: u8,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -158,6 +215,8 @@ pub(super) struct Document {
     pub revision: u64,
     pub entries: Vec<Entry>,
     pub cleanup: Vec<Cleanup>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub volumes: std::collections::BTreeMap<String, VolumeBackup>,
 }
 
 impl Default for Document {
@@ -167,6 +226,7 @@ impl Default for Document {
             revision: 0,
             entries: Vec::new(),
             cleanup: Vec::new(),
+            volumes: Default::default(),
         }
     }
 }

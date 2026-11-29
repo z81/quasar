@@ -1,0 +1,115 @@
+.app :is(.qc-input, .qc-select-trigger),
+.app .qc-form :where(input:not([type]), input[type="text"], input[type="search"], input[type="number"], input[type="email"], input[type="url"], input[type="password"], input[type="time"], input[type="date"], textarea, select) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  line-height: 1.45;
+}
+.app .qc-input { appearance: none; }
+.app textarea.qc-input { resize: vertical; }
+.app .qc-input::placeholder, .app .qc-form :is(input, textarea)::placeholder { color: var(--muted); opacity: 1; }
+.app :is(.qc-input, .qc-select-trigger):not(:disabled):hover,
+.app .qc-form :where(input:not([type]), input[type="text"], input[type="number"], textarea, select):not(:disabled):hover { border-color: var(--muted); }
+.app :is(.qc-button, .qc-form .button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 9px 15px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  color: var(--text);
+  font: inherit;
+  font-weight: 650;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.app :is(.qc-button, .qc-form .button):not(:disabled):hover { background: var(--surface-hover); }
+.app :is(.qc-primary, .qc-form .button.primary) { background: var(--accent-gradient); color: var(--on-accent); border-color: transparent; }
+.app :is(.qc-primary, .qc-form .button.primary):not(:disabled):hover { background: var(--accent-gradient-hover); }
+.app :is(.qc-quiet, .qc-form .button.ghost) { background: transparent; color: var(--accent-text); border-color: transparent; }
+.app :is(.qc-quiet, .qc-form .button.ghost):not(:disabled):hover { background: var(--accent-soft); }
+.app :is(.qc-button, .qc-select-trigger, .qc-input):disabled, .app .qc-form :is(.button, input, textarea, select):disabled {
+  cursor: not-allowed;
+  color: var(--muted);
+  border-color: var(--line);
+  background: var(--surface-soft);
+  opacity: .72;
+  box-shadow: none;
+}
+.app :is(.qc-button, .qc-input, .qc-select-trigger, .qc-picker-close):focus-visible,
+.app .qc-form :where(input, textarea, select, .button):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-color: var(--focus);
+}
+.app .qc-select { display: grid; align-content: start; gap: 7px; min-width: 0; }
+.app .qc-select > label { color: var(--secondary); font-size: 13px; font-weight: 700; line-height: 1.45; }
+.app .qc-select-trigger { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; cursor: pointer; }
+.app .ocean-device-picker .qc-select-trigger { gap: 8px; padding: 7px 10px; border-radius: 14px; background: var(--glass-control); font-size: 14px; }
+.app .ocean-device-picker .qc-select-trigger > svg { width: 14px; height: 14px; }
+.app .qc-select-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app .qc-select-trigger > svg { flex: none; transform: rotate(90deg); color: var(--muted); }
+.app .qc-select-trigger[aria-expanded="true"] { border-color: var(--focus); }
+.app .qc-select-trigger[aria-expanded="true"] > svg { transform: rotate(-90deg); }
+.app .qc-select-popover {
+  position: fixed;
+  inset: auto;
+  --qc-panel-width: min(var(--qc-width), 560px, calc(100vw - 24px));
+  left: clamp(12px, var(--qc-left), max(12px, calc(100vw - var(--qc-panel-width) - 12px)));
+  top: var(--qc-top, auto);
+  bottom: var(--qc-bottom, auto);
+  width: var(--qc-panel-width);
+  max-width: none;
+  max-height: min(460px, var(--qc-room), calc(100dvh - 24px));
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-sizing: border-box;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 12px 36px color-mix(in srgb, var(--navy) 24%, transparent);
+}
+.app .qc-select-popover::backdrop { background: transparent; }
+.app .qc-select-panel { display: flex; flex-direction: column; max-height: inherit; box-sizing: border-box; padding: 6px; }
+.app .qc-select-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-left: 9px; }
+.app .qc-select-heading > strong { min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+.app .qc-picker-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: var(--secondary); cursor: pointer; }
+.app .qc-picker-close:hover { background: var(--surface-hover); }
+.app .qc-select-search { display: flex; align-items: center; position: relative; margin: 0 2px 6px; }
+.app .qc-select-search > svg { position: absolute; left: 12px; color: var(--muted); pointer-events: none; }
+.app .qc-select-search .qc-input { padding-left: 36px; }
+.app .qc-select-list { min-height: 0; overflow: auto; overscroll-behavior: contain; scroll-padding: 4px; }
+.app .qc-select-list:focus { outline: 0; }
+.app .qc-select-group { padding: 12px 10px 3px; font-size: 12px; font-weight: 700; color: var(--muted); }
+.app .qc-select-option { display: flex; min-height: 44px; box-sizing: border-box; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 10px; border: 2px solid transparent; border-radius: 10px; line-height: 1.4; cursor: pointer; }
+.app .qc-select-option > span { min-width: 0; overflow-wrap: anywhere; }
+.app .qc-select-option > svg { flex: none; }
+.app .qc-select-option:hover { background: var(--surface-hover); }
+.app .qc-select-option[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-text); font-weight: 700; }
+.app .qc-select-list:focus-visible .qc-select-option[data-cursor="true"],
+.app .qc-select-panel:has(.qc-select-search input:focus-visible) .qc-select-option[data-cursor="true"] { border-color: var(--focus); }
+.app .qc-select-empty { margin: 0; padding: 18px 10px; color: var(--secondary); }
+@media (max-width: 600px) {
+  .app .qc-select-popover {
+    inset: auto 0 0;
+    width: 100%;
+    max-height: min(78dvh, 640px);
+    border-radius: 20px 20px 0 0;
+  }
+  .app .qc-select-panel { padding: 8px 10px max(12px, env(safe-area-inset-bottom)); }
+  .app .qc-select-popover::backdrop { background: rgb(3 19 41 / .44); }
+  .app .qc-input, .app .qc-form :where(input:not([type]), input[type="text"], input[type="search"], input[type="number"], input[type="email"], input[type="url"], input[type="password"], input[type="time"], input[type="date"], textarea, select) { font-size: 16px; }
+}

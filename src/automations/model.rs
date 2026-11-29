@@ -21,6 +21,8 @@ pub struct Scenario {
     pub name: String,
     pub enabled: bool,
     pub trigger: Trigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<StateTrigger>,
     pub timezone: String,
     pub time: String,
     pub weekdays: Vec<u8>,
@@ -31,8 +33,46 @@ pub struct Scenario {
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
     Manual,
+    Wake,
     Time,
     Connected,
+    HomeAssistant,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateTrigger {
+    pub source: String,
+    pub entity_id: String,
+    #[serde(default)]
+    pub from: String,
+    pub to: String,
+}
+
+impl StateTrigger {
+    fn valid(&self) -> bool {
+        let valid_id_part = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        let valid_state = |s: &str| {
+            s.trim() == s
+                && !s.is_empty()
+                && s.chars().count() <= 255
+                && !matches!(s, "unknown" | "unavailable")
+        };
+        identifier(&self.source)
+            && self.entity_id.len() <= 255
+            && self
+                .entity_id
+                .split_once('.')
+                .is_some_and(|(domain, name)| valid_id_part(domain) && valid_id_part(name))
+            && valid_state(&self.to)
+            && (self.from.is_empty() || valid_state(&self.from))
+            && self.to != self.from
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -152,6 +192,11 @@ impl Document {
                     "Некорректные настройки сценария «{}»",
                     scenario.name
                 ));
+            }
+            if scenario.trigger == Trigger::HomeAssistant
+                && !scenario.event.as_ref().is_some_and(StateTrigger::valid)
+            {
+                return Err(format!("В сценарии «{}» выберите источник, сущность и новое состояние Home Assistant. Прежнее состояние можно оставить пустым.", scenario.name));
             }
             let nodes: HashSet<_> = scenario.nodes.iter().map(|n| n.id.as_str()).collect();
             if nodes.len() != scenario.nodes.len() {

@@ -1,6 +1,8 @@
 //! Remote function and state servers (the HTTP protocols of v3rt3p/processor):
 //! functions are called by the LLM, state entries are shown to it each turn.
 
+pub(crate) mod scheduled;
+
 use std::collections::HashMap;
 
 use futures_util::StreamExt;
@@ -100,6 +102,116 @@ impl RemoteServers {
             .contains_key(name)
     }
 
+    /// Forward the configured Stable Audio token only to its own library.
+    fn generated_library_url(&self, duid: &str, path: &str) -> Option<reqwest::Url> {
+        let owner = self
+            .owners
+            .read()
+            .ok()?
+            .get("generated_music_library")?
+            .clone();
+        let base = reqwest::Url::parse(&owner).ok()?;
+        let mut url = base.join(&format!("library/{path}")).ok()?;
+        url.set_query(base.query());
+        url.query_pairs_mut().append_pair("duid", duid);
+        Some(url)
+    }
+
+    pub(crate) async fn generated_track_audio(&self, duid: &str, id: &str) -> Option<Vec<u8>> {
+        let url = self.generated_library_url(duid, &format!("{id}.mp3"))?;
+        let mut response = self.client.get(url).send().await.ok()?;
+        if !response.status().is_success()
+            || response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)?
+                .to_str()
+                .ok()?
+                != "audio/mpeg"
+        {
+            return None;
+        }
+        // 120 seconds at the generator's fixed 192 kbit/s fits within 3 MiB.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > 3 * 1024 * 1024 {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(body)
+    }
+
+    /// Ok(false) means the provider definitely did not start the track. Once
+    /// a start may have reached a provider, a second alarm must not be stacked.
+    pub(crate) async fn schedule_music(
+        &self,
+        duid: &str,
+        source: crate::schedules::MusicSource,
+        run_id: &str,
+        track: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let Some(player) = self.scheduled_player(duid, source).await else {
+            anyhow::ensure!(track.is_some(), "Музыкальный мост недоступен для остановки");
+            return Ok(false);
+        };
+        match track {
+            Some(track) => player.play(run_id, track).await,
+            None => player.stop(run_id).await.map(|()| true),
+        }
+    }
+
+    pub(crate) async fn scheduled_player(
+        &self, duid: &str, source: crate::schedules::MusicSource,
+    ) -> Option<scheduled::ScheduledPlayer> {
+        use crate::schedules::MusicSource;
+        let (url, track_key) = match source {
+            MusicSource::Generated => (self.generated_library_url(duid, "schedule"), "track_id"),
+            MusicSource::Spotify => {
+                // Discovery is read-only. If none of the configured bridges
+                // confirms this station in time, the alarm can still fall back.
+                let mut candidates = self
+                    .state_urls
+                    .iter()
+                    .map(|url| self.spotify_music_url(url, duid, true))
+                    .collect::<futures_util::stream::FuturesUnordered<_>>()
+                    .filter_map(futures_util::future::ready);
+                let url =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), candidates.next())
+                        .await
+                        .ok()
+                        .flatten();
+                (url, "uri")
+            }
+        };
+        Some(scheduled::ScheduledPlayer::new(self.client.clone(), url?, duid, track_key))
+    }
+
+    async fn spotify_music_url(
+        &self,
+        state_url: &str,
+        duid: &str,
+        require_scheduler: bool,
+    ) -> Option<reqwest::Url> {
+        let base = reqwest::Url::parse(state_url).ok()?;
+        let mut url = base.join("music").ok()?;
+        url.set_query(base.query());
+        url.query_pairs_mut().append_pair("duid", duid);
+        let mut identity_url = url.clone();
+        identity_url.query_pairs_mut().append_pair("op", "identity");
+        let identity = self
+            .client
+            .get(identity_url)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let identity = identity.json::<Value>().await.ok()?;
+        (identity["duid"].as_str() == Some(duid)
+            && (!require_scheduler || identity["scheduled_playback"] == true))
+            .then_some(url)
+    }
+
     /// Rich player operations go only to a configured bridge which explicitly
     /// confirms the selected station. A mutation is sent once and never retried.
     pub(crate) async fn player_music(
@@ -110,28 +222,9 @@ impl RemoteServers {
     ) -> Result<Value, (axum::http::StatusCode, String)> {
         use axum::http::StatusCode;
         for state_url in &self.state_urls {
-            let Ok(base) = reqwest::Url::parse(state_url) else {
+            let Some(mut url) = self.spotify_music_url(state_url, duid, false).await else {
                 continue;
             };
-            let Ok(mut url) = base.join("music") else {
-                continue;
-            };
-            url.set_query(base.query());
-            url.query_pairs_mut().append_pair("duid", duid);
-            let mut identity_url = url.clone();
-            identity_url.query_pairs_mut().append_pair("op", "identity");
-            let Ok(identity) = self.client.get(identity_url).send().await else {
-                continue;
-            };
-            if !identity.status().is_success() {
-                continue;
-            }
-            let Ok(identity) = identity.json::<Value>().await else {
-                continue;
-            };
-            if identity["duid"].as_str() != Some(duid) {
-                continue;
-            }
             for (key, value) in query {
                 url.query_pairs_mut().append_pair(key, value);
             }

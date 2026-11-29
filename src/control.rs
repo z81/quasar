@@ -27,6 +27,12 @@ pub struct Action {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct TurnTiming {
+    pub label: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CommandRecord {
     pub id: String,
     pub created_at: String,
@@ -39,6 +45,8 @@ pub struct CommandRecord {
     pub status: String,
     pub response: Option<String>,
     pub actions: Vec<Action>,
+    #[serde(default)]
+    pub timings: Vec<TurnTiming>,
     pub error: Option<String>,
     pub delivered: usize,
 }
@@ -88,6 +96,7 @@ impl Control {
     ) -> Result<CommandFeedback> {
         let id = Uuid::new_v4().to_string();
         let label = match action {
+            "voice" => "Голос",
             "push-text" => "Команда",
             "push-raw" => "Озвучить",
             "push" => "Событие",
@@ -100,6 +109,7 @@ impl Control {
             .or(body["action"].as_str())
             .unwrap_or(label)
             .to_owned();
+        let replay_action = if action == "voice" { "push-text" } else { action };
         let record = CommandRecord {
             id: id.clone(),
             created_at: Utc::now().to_rfc3339(),
@@ -107,11 +117,12 @@ impl Control {
             station: station.into(),
             label: label.into(),
             text,
-            path: format!("/devices/{duid}/{action}"),
+            path: format!("/devices/{duid}/{replay_action}"),
             body,
-            status: "queued".into(),
+            status: if action == "voice" { "running" } else { "queued" }.into(),
             response: None,
             actions: vec![],
+            timings: vec![],
             error: None,
             delivered: 0,
         };
@@ -196,6 +207,26 @@ impl CommandFeedback {
     }
     pub async fn delivered(&self, count: usize) {
         self.update(|record| record.delivered = count).await;
+    }
+    pub async fn recognized(&self, text: &str, provider: String, elapsed: std::time::Duration) {
+        self.update(|record| {
+            record.text = text.to_owned();
+            record.body["eventText"] = json!(text);
+            record.timings.push(TurnTiming {
+                label: format!("От конца фразы до текста · {provider}"),
+                elapsed_ms: elapsed.as_millis() as u64,
+            });
+        }).await;
+    }
+    pub async fn timing(&self, label: &str, elapsed: std::time::Duration) {
+        self.update(|record| {
+            if record.timings.len() < 100 {
+                record.timings.push(TurnTiming {
+                    label: label.to_owned(),
+                    elapsed_ms: elapsed.as_millis() as u64,
+                });
+            }
+        }).await;
     }
     pub async fn running(&self) {
         self.update(|record| {

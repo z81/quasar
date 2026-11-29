@@ -1,6 +1,7 @@
 //! Station preferences with per-field conflict detection and pre-change backups.
 mod catalog;
 mod firmware;
+pub(crate) mod music_source;
 
 use crate::{api::ApiState, auth::AuthManager, connections::StationCommand, device_access::operations as ops};
 use axum::{extract::{DefaultBodyLimit, Path, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::get, Json, Router};
@@ -17,6 +18,7 @@ struct Update { group: String, changes: Vec<Change> }
 
 pub(crate) fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
     Router::new()
+        .route("/devices/{duid}/music-source", get(music_source::read).put(music_source::update))
         .route("/devices/{duid}/preferences/{scope}", get(read).patch(update))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Arc::new(Context { api, auth, changes: Mutex::new(()) }))

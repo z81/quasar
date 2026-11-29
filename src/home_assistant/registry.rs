@@ -64,6 +64,97 @@ async fn connect(address: &str, token: &str) -> Result<Socket> {
     Ok(socket)
 }
 
+/// A live state_changed subscription delivers transitions only, including after reconnect.
+pub(crate) struct StateEvents {
+    socket: Socket,
+    ping_id: u64,
+}
+
+impl StateEvents {
+    pub async fn subscribe(address: &str, token: &str) -> Result<Self> {
+        let mut socket = connect(address, token).await?;
+        request_message(
+            &mut socket,
+            1,
+            json!({"type":"subscribe_events","event_type":"state_changed"}),
+        )
+        .await?;
+        Ok(Self { socket, ping_id: 1 })
+    }
+
+    pub async fn next(&mut self) -> Result<(String, String, String)> {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        loop {
+            let message = match timeout(Duration::from_secs(60), receive(&mut self.socket)).await {
+                Ok(message) => message?,
+                Err(_) => {
+                    self.ping_id += 1;
+                    let ping =
+                        Message::Text(json!({"id":self.ping_id,"type":"ping"}).to_string().into());
+                    timeout(Duration::from_secs(10), async {
+                        self.socket.send(ping).await?;
+                        receive(&mut self.socket).await
+                    })
+                    .await??
+                }
+            };
+            if message["type"] != "event"
+                || message["id"] != 1
+                || message["event"]["event_type"] != "state_changed"
+            {
+                continue;
+            }
+            let data = &message["event"]["data"];
+            if let (Some(id), Some(from), Some(to)) = (
+                data["entity_id"].as_str(),
+                data["old_state"]["state"].as_str(),
+                data["new_state"]["state"].as_str(),
+            ) {
+                if from != to
+                    && !matches!(from, "unknown" | "unavailable")
+                    && !matches!(to, "unknown" | "unavailable")
+                {
+                    return Ok((id.into(), from.into(), to.into()));
+                }
+            }
+        }
+    }
+}
+
+/// A state_changed event already proves this HA user can read the entity. Recheck the
+/// dashboard's additional Assist exposure, entity visibility and device-disable filters.
+pub(crate) async fn event_visible(address: &str, token: &str, entity_id: &str) -> Result<bool> {
+    let mut socket = connect(address, token).await?;
+    let exposure = request(&mut socket, 1, "homeassistant/expose_entity/list").await?;
+    if exposure["exposed_entities"][entity_id]["conversation"] != true {
+        return Ok(false);
+    }
+    let entries = request_message(
+        &mut socket,
+        2,
+        json!({"type":"config/entity_registry/get_entries","entity_ids":[entity_id]}),
+    )
+    .await?;
+    let entry = entries
+        .get(entity_id)
+        .context("missing entity lookup result")?;
+    if !entry["hidden_by"].is_null() || !entry["disabled_by"].is_null() {
+        return Ok(false);
+    }
+    if let Some(device_id) = entry["device_id"].as_str() {
+        let devices = array(request(&mut socket, 3, "config/device_registry/list").await?)?;
+        if devices
+            .iter()
+            .any(|d| d["id"] == device_id && !d["disabled_by"].is_null())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn snapshot(socket: &mut Socket) -> Result<Registry> {
     // Require the exposure list. Reading all states must not expand Assist's scope.
     let exposed = request(socket, 1, "homeassistant/expose_entity/list").await?;

@@ -3,7 +3,7 @@ use chrono::{
 };
 use chrono_tz::Tz;
 
-use super::{Input, Kind, Result, ScheduleError};
+use super::{Input, Kind, MusicSource, Result, ScheduleError, ScheduleMusic};
 
 pub(super) fn stamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -50,6 +50,15 @@ pub(super) fn validate(mut input: Input, now: DateTime<Utc>) -> Result<(Input, O
     if input.kind == Kind::Alarm {
         input.text.clear();
     }
+    if let Some(music) = &mut input.music {
+        validate_music(music)?;
+    }
+    if let Some(volume) = input.volume {
+        if input.kind != Kind::Alarm {
+            return invalid("Громкость пробуждения доступна только для будильников");
+        }
+        volume.validate()?;
+    }
     if input.time.len() != 5 {
         return invalid("Укажите время в формате ЧЧ:ММ");
     }
@@ -90,6 +99,35 @@ pub(super) fn validate(mut input: Input, now: DateTime<Utc>) -> Result<(Input, O
         None
     };
     Ok((input, next))
+}
+
+pub(crate) fn validate_music(music: &mut ScheduleMusic) -> Result<()> {
+    let valid_id = match music.source {
+        MusicSource::Generated => {
+            music.track_id.len() == 32
+                && music
+                    .track_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }
+        MusicSource::Spotify => music
+            .track_id
+            .strip_prefix("spotify:track:")
+            .is_some_and(|id| id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())),
+    };
+    if !valid_id {
+        return invalid("Некорректный идентификатор музыкального трека");
+    }
+    music.title = music.title.trim().to_owned();
+    if music.title.is_empty()
+        || music.title.chars().count() > 512
+        || music.title.chars().any(char::is_control)
+    {
+        return invalid(
+            "Название трека должно содержать от 1 до 512 символов без переносов строк",
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn next(input: &Input, after: DateTime<Utc>) -> Result<Option<String>> {

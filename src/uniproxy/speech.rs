@@ -59,16 +59,22 @@ type Pcm = mpsc::UnboundedReceiver<Result<Bytes>>;
 
 /// When the voice request being answered ended: the answer's first audio
 /// frame logs its latency from there
-#[derive(Clone, Copy)]
 pub struct SpeechEnd {
     /// the end of the last recognized word (gigastt's word times), if known
     pub speech: Option<Instant>,
     /// the end of the utterance: gigastt's end of utterance or the station's Close
     pub utterance: Instant,
+    first_pcm: AtomicBool,
+    first_page: AtomicBool,
 }
 
 impl SpeechEnd {
-    fn log_first_audio(self) {
+    pub fn new(speech: Option<Instant>, utterance: Instant) -> Self {
+        Self { speech, utterance, first_pcm: AtomicBool::new(false), first_page: AtomicBool::new(false) }
+    }
+
+    fn log_first_audio(&self) {
+        if self.first_page.swap(true, Ordering::Relaxed) { return; }
         let utterance = self.utterance.elapsed().as_millis();
         match self.speech {
             Some(speech) => tracing::info!(
@@ -80,16 +86,37 @@ impl SpeechEnd {
     }
 }
 
+struct PartTiming<'a> {
+    speech_end: Option<&'a SpeechEnd>,
+    requested_text: bool,
+    received_pcm: bool,
+    skipped_chunks: usize,
+    first_pcm_latency: Option<Duration>,
+}
+
+impl PartTiming<'_> {
+    fn received_audio(&mut self) {
+        if self.received_pcm { return; }
+        self.received_pcm = true;
+        if let Some(end) = self.speech_end {
+            if !end.first_pcm.swap(true, Ordering::Relaxed) {
+                self.first_pcm_latency = Some(end.utterance.elapsed());
+            }
+        }
+    }
+}
+
 /// Speaks a text known whole; empty text is not spoken at all
 pub async fn speak_text(
     context: &Arc<UniproxyContext>,
     outbox: &Outbox,
     text: &str,
     reference_message_id: &str,
-    speech_end: Option<SpeechEnd>,
+    speech_end: Option<&SpeechEnd>,
     style: SpeechStyle,
     voice: Option<&str>,
     style_instruction: Option<&str>,
+    feedback: Option<&crate::control::CommandFeedback>,
 ) -> Result<()> {
     if text.is_empty() {
         return Ok(());
@@ -97,7 +124,7 @@ pub async fn speak_text(
     let (chunks, receiver) = mpsc::unbounded_channel();
     let _ = chunks.send(text.to_string());
     drop(chunks);
-    speak(context, outbox, receiver, reference_message_id, speech_end, style, voice, style_instruction).await
+    speak(context, outbox, receiver, reference_message_id, speech_end, style, voice, style_instruction, feedback).await
 }
 
 /// Speaks the chunks of a part through one TTS stream, closed once the
@@ -107,19 +134,36 @@ pub async fn speak(
     outbox: &Outbox,
     chunks: mpsc::UnboundedReceiver<String>,
     reference_message_id: &str,
-    speech_end: Option<SpeechEnd>,
+    speech_end: Option<&SpeechEnd>,
     style: SpeechStyle,
     voice: Option<&str>,
     style_instruction: Option<&str>,
+    feedback: Option<&crate::control::CommandFeedback>,
 ) -> Result<()> {
     anyhow::ensure!(if style == SpeechStyle::Whisper { crate::whisper::available(&context.config) } else { context.can_speak() }, "Синтез речи не настроен в настройках сервера Quasar");
-    let speech = stream_speech(context, outbox, chunks, reference_message_id, speech_end, style, voice, style_instruction);
-    match tokio::time::timeout(SPEECH_LIFETIME, speech).await {
+    let started = Instant::now();
+    let mut timing = PartTiming { speech_end, requested_text: false, received_pcm: false, skipped_chunks: 0, first_pcm_latency: None };
+    let speech = stream_speech(context, outbox, chunks, reference_message_id, style, voice, style_instruction, &mut timing);
+    let result = match tokio::time::timeout(SPEECH_LIFETIME, speech).await {
+        Ok(Ok(())) if timing.requested_text && !timing.received_pcm => Err(anyhow!("TTS returned no audio")),
         Ok(result) => result,
         Err(_) => Err(anyhow!(
             "TTS streaming took longer than {SPEECH_LIFETIME:?}"
         )),
+    };
+    let elapsed = started.elapsed();
+    if let Some(feedback) = feedback {
+        if let Some(latency) = timing.first_pcm_latency {
+            feedback.timing("От конца фразы до первого звука синтеза", latency).await;
+        }
+        if timing.received_pcm && timing.skipped_chunks > 0 {
+            feedback.action("Озвучка", "failed", Some(&format!("Пропущено фрагментов речи: {}", timing.skipped_chunks))).await;
+        }
+        if timing.received_pcm || result.is_err() {
+            feedback.timing("Поток озвучки", elapsed).await;
+        }
     }
+    result
 }
 
 async fn stream_speech(
@@ -127,14 +171,15 @@ async fn stream_speech(
     outbox: &Outbox,
     mut chunks: mpsc::UnboundedReceiver<String>,
     reference_message_id: &str,
-    mut speech_end: Option<SpeechEnd>,
     style: SpeechStyle,
     _voice: Option<&str>,
     style_instruction: Option<&str>,
+    timing: &mut PartTiming<'_>,
 ) -> Result<()> {
     // dropping the guard closes the stream, dropping the encoder kills ffmpeg
     let stream = outbox.open_tts_stream(reference_message_id)?;
     let (encoder, input, mut output) = Transcoder::pcm_to_ogg(speech_rate(context, style))?;
+    let mut speech_end = timing.speech_end;
     let drain = async {
         let mut buffer = vec![0; 16_384];
         loop {
@@ -161,7 +206,7 @@ async fn stream_speech(
         }
         _ => None,
     };
-    tokio::try_join!(feed(context, &mut chunks, input, style, style_instruction, prepared), drain)?;
+    tokio::try_join!(feed(context, &mut chunks, input, style, style_instruction, prepared, timing), drain)?;
     encoder.finish().await
 }
 
@@ -174,6 +219,7 @@ async fn feed(
     style: SpeechStyle,
     style_instruction: Option<&str>,
     mut prepared: Option<JoinHandle<Result<DesignVoice>>>,
+    timing: &mut PartTiming<'_>,
 ) -> Result<()> {
     // dropping the set (on an abort) cancels the requests still running
     let mut syntheses = JoinSet::new();
@@ -198,6 +244,7 @@ async fn feed(
                     }
                 }
             }
+            timing.requested_text = true;
             started.push_back(synthesize(
                 context,
                 text,
@@ -217,13 +264,17 @@ async fn feed(
                 None => more_text = false,
             },
             pcm = next_pcm(&mut started), if !started.is_empty() => match pcm {
-                Some(Ok(pcm)) => write_samples(&mut input, &mut odd_byte, &pcm).await.context("writing PCM to ffmpeg")?,
+                Some(Ok(pcm)) => {
+                    if !pcm.is_empty() { timing.received_audio(); }
+                    write_samples(&mut input, &mut odd_byte, &pcm).await.context("writing PCM to ffmpeg")?;
+                }
                 Some(Err(error)) => {
                     if style == SpeechStyle::Whisper {
                         // A normal-voice fallback or silently skipped whisper
                         // would break the user's explicit quiet response mode.
                         return Err(error);
                     }
+                    timing.skipped_chunks += 1;
                     tracing::warn!("a chunk is skipped: {error:#}");
                     started.pop_front();
                     odd_byte = None;
@@ -481,6 +532,7 @@ async fn prepare_design_voice(context: &UniproxyContext, instruction: &str) -> R
     let instructions = design_instructions(context, instruction);
     let (name, seed) = design_voice_key(&instructions);
     if base.voices().await?.iter().any(|voice| voice == &name) {
+        context.recent_voices.remember(&name, instruction);
         return Ok(DesignVoice { name });
     }
     let wav = design
@@ -493,6 +545,7 @@ async fn prepare_design_voice(context: &UniproxyContext, instruction: &str) -> R
         )
         .await?;
     base.register_voice(&name, DESIGN_REFERENCE_TEXT, &wav).await?;
+    context.recent_voices.remember(&name, instruction);
     tracing::info!("VoiceDesign reference '{name}' registered for '{}'", shown(instruction));
     Ok(DesignVoice { name })
 }

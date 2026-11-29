@@ -1,6 +1,7 @@
 mod editor;
+mod event;
 
-use crate::{api, state::ControlState};
+use crate::{api, home_assistant::model::Snapshot, state::ControlState};
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
 use serde_json::{json, Value};
@@ -16,6 +17,7 @@ struct Data {
     error: Signal<Option<String>>,
     feedback: Signal<Option<String>>,
     running: Signal<bool>,
+    event_sources: Signal<Value>,
 }
 
 fn endpoint(duid: &str) -> String {
@@ -58,6 +60,7 @@ async fn refresh(state: ControlState, duid: &str, mut data: Data, initial: bool)
                 return;
             }
             data.history.set(items(&value["history"]));
+            data.event_sources.set(value["event_sources"].clone());
             data.running
                 .set(value["running"].as_bool().unwrap_or(false));
             if initial {
@@ -176,8 +179,25 @@ fn StationAutomations(
         error: use_signal(|| None),
         feedback: use_signal(|| None),
         running: use_signal(|| false),
+        event_sources: use_signal(Value::default),
     };
     let mut section = use_signal(|| "scenarios");
+    let needs_sources = use_memo(move || {
+        section() == "scenarios"
+            && data.draft.read()["scenarios"]
+                .as_array()
+                .is_some_and(|rules| rules.iter().any(|rule| rule["trigger"] == "home_assistant"))
+    });
+    let mut sources = use_resource(move || {
+        let needed = needs_sources();
+        async move {
+            if needed {
+                api::get::<Vec<Snapshot>>(state, "/home-assistant").await
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    });
     let initial_duid = duid.clone();
     use_future(move || {
         let duid = initial_duid.clone();
@@ -186,6 +206,9 @@ fn StationAutomations(
             loop {
                 TimeoutFuture::new(5000).await;
                 if state.allowed() {
+                    if *needs_sources.peek() && !sources.pending() {
+                        sources.restart();
+                    }
                     refresh(state, &duid, data, false).await;
                 }
             }
@@ -221,7 +244,7 @@ fn StationAutomations(
                         if (data.running)() { button { class:"button secondary", onclick:move |_| action(state,stop_duid.clone(),data,"/stop",json!({})), "Остановить текущий сценарий" } }
                     }
                     for (index, scenario_key) in scenarios.iter().enumerate().map(|(index,item)|(index,text(&item["id"]))) {
-                        editor::ScenarioEditor { key:"{scenario_key}", state, duid:duid.clone(), data, index, dirty }
+                        editor::ScenarioEditor { key:"{scenario_key}", state, duid:duid.clone(), data, index, dirty, sources }
                     }
                     section { class:"card settings-card",
                         h3 { "Журнал сценариев" }

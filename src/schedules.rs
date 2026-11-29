@@ -1,6 +1,7 @@
 //! Persistent station alarms, timers and spoken reminders. Claims are saved before any
 //! command is queued, and ambiguous reminder deliveries are never replayed.
 
+mod audio;
 mod engine;
 mod model;
 mod time;
@@ -21,7 +22,11 @@ use crate::storage::Storage;
 use model::{Cleanup, Document, Entry};
 use time::{parse_stamp, stamp, validate};
 
-pub use model::{CreateTimer, Input, Kind, Result, Schedule, ScheduleError};
+pub use model::{
+    AlarmVolume, CreateTimer, Input, Kind, MusicSource, Result, Schedule, ScheduleError,
+    ScheduleMusic,
+};
+pub(crate) use time::validate_music;
 
 const KEY: &str = "schedules:v1";
 const MAX_TOTAL: usize = 1000;
@@ -32,26 +37,40 @@ const PENDING_STOP: &str = "Остановка сигнала ожидает п�
 pub trait Delivery: Send + Sync {
     fn connected(&self, duid: &str) -> bool;
     async fn deliver(&self, item: &Schedule, run_id: &str) -> anyhow::Result<()>;
-    /// The native alarm channel is shared: this may stop every active alarm on
-    /// the station. The scheduler retires all of them before invoking it.
-    async fn stop(&self, duid: &str, run_id: &str) -> anyhow::Result<()>;
+    /// Native stops affect the shared alarm channel. Music stops address one occurrence.
+    async fn stop(
+        &self,
+        duid: &str,
+        run_id: &str,
+        music: Option<MusicSource>,
+    ) -> anyhow::Result<()>;
     /// Delete an occurrence known to have ended, without stopping other alarms.
     async fn cancel(&self, duid: &str, run_id: &str) -> anyhow::Result<()>;
 }
 
 pub struct Scheduler {
+    pub sleep: Arc<crate::music_sleep::SleepTimers>,
     storage: Arc<Storage>,
     delivery: Arc<dyn Delivery>,
     changes: Mutex<()>,
+    cleanup_finished: tokio::sync::watch::Sender<()>,
+    audio_starts: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    volume_owners: Mutex<std::collections::HashMap<String, String>>,
     started: AtomicBool,
 }
 
 impl Scheduler {
     pub async fn load(storage: Arc<Storage>, delivery: Arc<dyn Delivery>) -> Result<Arc<Self>> {
         let service = Arc::new(Self {
+            sleep: crate::music_sleep::SleepTimers::load(storage.clone())
+                .await
+                .map_err(unavailable)?,
             storage,
             delivery,
             changes: Mutex::new(()),
+            cleanup_finished: tokio::sync::watch::channel(()).0,
+            volume_owners: Default::default(),
+            audio_starts: Default::default(),
             started: AtomicBool::new(false),
         });
         if service.storage.is_persistent() {
@@ -126,6 +145,8 @@ impl Scheduler {
                 kind: input.kind,
                 title: input.title.clone(),
                 text: input.text.clone(),
+                music: input.music.clone(),
+                volume: input.volume,
                 time: input.time.clone(),
                 date: input.date.clone(),
                 weekdays: input.weekdays.clone(),
@@ -141,6 +162,7 @@ impl Scheduler {
                 .into(),
                 last_error: None,
                 active_run_id: None,
+                active_music: None,
                 ringing_until: None,
                 snoozed_until: None,
                 duration_seconds: None,
@@ -167,24 +189,34 @@ impl Scheduler {
             calendar(entry)?;
             editable(entry)?;
             let item = &mut entry.schedule;
+            let calendar_changed = item.kind != input.kind
+                || item.time != input.time
+                || item.date != input.date
+                || item.weekdays != input.weekdays
+                || item.timezone != input.timezone
+                || item.enabled != input.enabled;
             item.kind = input.kind;
             item.title = input.title.clone();
             item.text = input.text.clone();
+            item.music = input.music.clone();
+            item.volume = input.volume;
             item.time = input.time.clone();
             item.date = input.date.clone();
             item.weekdays = input.weekdays.clone();
             item.timezone = input.timezone.clone();
             item.enabled = input.enabled;
-            item.snoozed_until = None;
-            item.status = if input.enabled {
-                "scheduled"
-            } else {
-                "disabled"
-            }
-            .into();
-            item.last_error = None;
             item.updated_at = stamp(now);
-            entry.regular_next_at = next.clone();
+            if calendar_changed {
+                item.snoozed_until = None;
+                item.status = if input.enabled {
+                    "scheduled"
+                } else {
+                    "disabled"
+                }
+                .into();
+                item.last_error = None;
+                entry.regular_next_at = next.clone();
+            }
             entry.refresh_next();
             Ok(entry.schedule.clone())
         })
@@ -197,6 +229,9 @@ impl Scheduler {
             let entry = find_mut(doc, duid, id)?;
             calendar(entry)?;
             editable(entry)?;
+            if entry.schedule.enabled == enabled {
+                return Ok(entry.schedule.clone());
+            }
             let mut input = entry.schedule.input();
             input.enabled = enabled;
             let (_, next) = validate(input, Utc::now())?;
@@ -206,6 +241,37 @@ impl Scheduler {
             entry.schedule.last_error = None;
             entry.schedule.updated_at = stamp(Utc::now());
             entry.regular_next_at = next;
+            entry.refresh_next();
+            Ok(entry.schedule.clone())
+        })
+        .await
+    }
+
+    pub async fn skip_next(&self, duid: &str, id: &str, expected_at: &str) -> Result<Schedule> {
+        self.require_station(duid).await?;
+        self.change(|doc| {
+            let entry = find_mut(doc, duid, id)?;
+            editable(entry)?;
+            let item = &entry.schedule;
+            let now = Utc::now();
+            if item.kind != Kind::Alarm
+                || !item.enabled
+                || item.weekdays.is_empty()
+                || item.snoozed_until.is_some()
+                || entry.regular_next_at.as_deref() != Some(expected_at)
+            {
+                return Err(ScheduleError::Conflict(
+                    "Ближайший звонок изменился или этот будильник не повторяется".into(),
+                ));
+            }
+            let occurrence = parse_stamp(expected_at)?;
+            if occurrence <= now {
+                return Err(ScheduleError::Conflict(
+                    "Время этого звонка уже наступило".into(),
+                ));
+            }
+            entry.regular_next_at = time::next(&item.input(), occurrence)?;
+            entry.schedule.updated_at = stamp(now);
             entry.refresh_next();
             Ok(entry.schedule.clone())
         })
@@ -226,27 +292,84 @@ impl Scheduler {
     }
 
     pub async fn stop(&self, duid: &str, id: &str) -> Result<Schedule> {
-        self.end_alarm(duid, id, false).await
+        self.end_alarm(duid, id, false, None).await
     }
 
     pub async fn snooze(&self, duid: &str, id: &str) -> Result<Schedule> {
-        self.end_alarm(duid, id, true).await
+        self.end_alarm(duid, id, true, None).await
     }
 
-    async fn end_alarm(&self, duid: &str, id: &str, snooze: bool) -> Result<Schedule> {
+    pub async fn stop_all(&self, duid: &str) -> Result<Option<(Schedule, bool)>> {
+        self.require_station(duid).await?;
+        self.change(|doc| {
+            let mut active = doc
+                .entries
+                .iter()
+                .map(|entry| &entry.schedule)
+                .filter(|item| item.duid == duid && item.active_run_id.is_some());
+            let Some(first) = active.next() else {
+                return Ok(None);
+            };
+            let id = first.id.clone();
+            let stops_native =
+                first.active_music.is_none() || active.any(|item| item.active_music.is_none());
+            ensure_no_claims(doc, duid)?;
+            retire(doc, duid, AlarmChannel::All, "stopped", Utc::now());
+            Ok(Some((
+                find_mut(doc, duid, &id)?.schedule.clone(),
+                stops_native,
+            )))
+        })
+        .await
+    }
+
+    pub async fn wait_for_alarm_stop(&self, duid: &str, run_id: &str) -> Result<()> {
+        let mut changes = self.cleanup_finished.subscribe();
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let (_, doc) = self.read().await?;
+                if !doc
+                    .cleanup
+                    .iter()
+                    .any(|item| item.duid == duid && item.run_id == run_id)
+                {
+                    return Ok(());
+                }
+                changes.changed().await.map_err(unavailable)?;
+            }
+        })
+        .await
+        .map_err(|_| {
+            ScheduleError::Conflict("Колонка не подтвердила остановку будильника вовремя".into())
+        })?
+    }
+
+    pub async fn wake(&self, duid: &str, id: &str, run_id: &str) -> Result<Schedule> {
+        self.end_alarm(duid, id, false, Some(run_id)).await
+    }
+
+    async fn end_alarm(
+        &self,
+        duid: &str,
+        id: &str,
+        snooze: bool,
+        wake_run: Option<&str>,
+    ) -> Result<Schedule> {
         self.require_station(duid).await?;
         self.change(|doc| {
             let target = find_mut(doc, duid, id)?;
             if !target.schedule.kind.rings()
-                || (snooze && target.schedule.kind != Kind::Alarm)
+                || ((snooze || wake_run.is_some()) && target.schedule.kind != Kind::Alarm)
+                || wake_run.is_some_and(|run| target.schedule.active_run_id.as_deref() != Some(run))
                 || target.schedule.active_run_id.is_none()
             {
                 return Err(ScheduleError::Conflict(
                     "Этот будильник или таймер сейчас не звонит либо не поддерживает повтор".into(),
                 ));
             }
+            let channel = AlarmChannel::of(&target.schedule);
             ensure_no_claims(doc, duid)?;
-            retire_station(doc, duid, "stopped", Utc::now());
+            retire(doc, duid, channel, "stopped", Utc::now());
             let target = find_mut(doc, duid, id)?;
             if snooze {
                 target.schedule.snoozed_until = Some(stamp(Utc::now() + Duration::minutes(10)));
@@ -264,6 +387,7 @@ impl Scheduler {
             if let Some(entry) = doc.entries.iter_mut().find(|entry| {
                 entry.schedule.duid == duid
                     && entry.schedule.active_run_id.as_deref() == Some(run_id)
+                    && entry.schedule.active_music.is_none()
             }) {
                 if playing {
                     entry.schedule.status = "ringing".into();
@@ -278,6 +402,8 @@ impl Scheduler {
                     doc.cleanup.push(Cleanup {
                         duid: duid.to_owned(),
                         run_id: run_id.to_owned(),
+                        schedule_id: Some(entry.schedule.id.clone()),
+                        music: None,
                         stop_channel: false,
                         claim: None,
                         retry_at: None,
@@ -410,13 +536,40 @@ fn busy<T>() -> Result<T> {
     ))
 }
 
-fn retire_station(doc: &mut Document, duid: &str, status: &str, now: chrono::DateTime<Utc>) {
-    for entry in doc
-        .entries
-        .iter_mut()
-        .filter(|entry| entry.schedule.duid == duid)
-    {
+#[derive(Hash, PartialEq, Eq)]
+enum AlarmChannel {
+    All,
+    Native,
+    Music(String),
+}
+
+impl AlarmChannel {
+    /// Called for an active occurrence; a music provider addresses it by its run ID.
+    fn of(item: &Schedule) -> Self {
+        match (&item.active_run_id, item.active_music) {
+            (Some(run_id), Some(_)) => Self::Music(run_id.clone()),
+            _ => Self::Native,
+        }
+    }
+}
+
+fn retire(
+    doc: &mut Document,
+    duid: &str,
+    channel: AlarmChannel,
+    status: &str,
+    now: chrono::DateTime<Utc>,
+) {
+    for entry in doc.entries.iter_mut().filter(|entry| {
+        entry.schedule.duid == duid
+            && match &channel {
+                AlarmChannel::All => true,
+                AlarmChannel::Native => entry.schedule.active_music.is_none(),
+                AlarmChannel::Music(id) => entry.schedule.active_run_id.as_ref() == Some(id),
+            }
+    }) {
         if let Some(run_id) = entry.schedule.active_run_id.take() {
+            let music = entry.schedule.active_music.take();
             if !doc
                 .cleanup
                 .iter()
@@ -425,6 +578,8 @@ fn retire_station(doc: &mut Document, duid: &str, status: &str, now: chrono::Dat
                 doc.cleanup.push(Cleanup {
                     duid: duid.to_owned(),
                     run_id,
+                    schedule_id: Some(entry.schedule.id.clone()),
+                    music,
                     stop_channel: true,
                     claim: None,
                     retry_at: None,

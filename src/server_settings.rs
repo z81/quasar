@@ -84,7 +84,7 @@ pub struct Bootstrap {
 
 #[derive(Serialize)]
 pub struct SettingsView {
-    revision: u64,
+    pub(crate) revision: u64,
     persistent: bool,
     ready: bool,
     issues: Vec<String>,

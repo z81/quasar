@@ -28,9 +28,12 @@ pub struct PlayerStatus {
     pub album: Option<String>,
     pub cover_url: Option<String>,
     pub volume: Option<u8>,
+    #[serde(skip)]
+    volume_reported_at: Option<Instant>,
     pub muted: Option<bool>,
     pub updated_at: Option<String>,
     pub capabilities: Capabilities,
+    pub sleep_timer: Option<Value>,
     #[serde(skip)]
     stream_id: Option<String>,
 }
@@ -91,6 +94,7 @@ impl PlayerRegistry {
                 .sound_max_level
                 .filter(|level| *level > 0)
                 .unwrap_or(10);
+            player.volume_reported_at = Some(Instant::now());
             player.volume = Some(((u64::from(level) * 100 / u64::from(max)).min(100)) as u8);
         }
         if let Some(muted) = state
@@ -155,6 +159,17 @@ impl PlayerRegistry {
             }
         }
         player.updated_at = Some(Utc::now().to_rfc3339());
+    }
+
+    pub(crate) fn volume(&self, duid: &str) -> Option<u8> {
+        self.players.lock().unwrap_or_else(PoisonError::into_inner)
+            .get(duid).and_then(|player| player.volume)
+    }
+
+    pub(crate) fn volume_reported_since(&self, duid: &str, instant: Instant) -> Option<u8> {
+        let players = self.players.lock().unwrap_or_else(PoisonError::into_inner);
+        let player = players.get(duid)?;
+        player.volume.filter(|_| player.volume_reported_at.is_some_and(|at| at >= instant))
     }
 
     fn snapshot(&self, duid: &str) -> PlayerStatus {
@@ -230,7 +245,10 @@ async fn bridge_state(remote: &RemoteServers, duid: &str, native: &PlayerStatus)
                 && matches!(value["state"].as_str(), Some("playing" | "buffering" | "paused" | "finished"))
             {
                 value["source"] = json!("Stable Audio");
-                value["title"] = value["prompt"].clone();
+                value["title"] = value["current_title"].as_str()
+                    .filter(|title| !title.trim().is_empty())
+                    .map(|title| json!(title))
+                    .unwrap_or_else(|| value["prompt"].clone());
                 value["artist"] = json!(if value["mode"] == "radio" { "AI-радио" } else { "Созданная музыка" });
                 if value["state"] == "finished" {
                     value["state"] = json!(native.state);
@@ -338,6 +356,9 @@ pub async fn action(
     body: &Value,
 ) -> Result<PlayerReceipt, PlayerError> {
     use axum::http::StatusCode;
+    if body["action"] == "stop" {
+        return stop_music(registry, remote, duid).await;
+    }
     if !registry.is_connected(duid) {
         return Err(PlayerError(StatusCode::CONFLICT, "Колонка не подключена"));
     }
@@ -369,12 +390,9 @@ pub async fn action(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Громкость должна быть целым числом от 0 до 100",
                 ))?;
-            Some(client_action(
-                "sound_set_level",
-                json!({"new_level":volume.div_ceil(10),"new_percent_level":volume}),
-            ))
+            Some(volume_directive(volume as u8))
         }
-        "pause" | "stop" => Some(client_action("audio_stop", json!({}))),
+        "pause" => Some(client_action("audio_stop", json!({}))),
         "resume" | "next" | "previous" => None,
         _ => {
             return Err(PlayerError(
@@ -390,18 +408,6 @@ pub async fn action(
                 directives: vec![directive],
             },
         );
-        // Stop native playback first, then cancel the generator even while
-        // its first track is still preparing and has no station stream ID.
-        if name == "stop" && remote.owns("stop_music_radio") {
-            let result = remote.call_by_name(
-                "stop_music_radio", &Some(json!({})), duid,
-                &json!({"serverType":"quasar", "deviceId":duid}),
-            ).await.map_err(|_| PlayerError(
-                StatusCode::BAD_GATEWAY,
-                "Остановка отправлена колонке, но генератор музыки недоступен",
-            ))?;
-            return Ok(PlayerReceipt { delivered, result });
-        }
         return Ok(PlayerReceipt {
             delivered,
             result: if delivered > 0 {
@@ -444,6 +450,57 @@ pub async fn action(
         delivered: 1,
         result,
     })
+}
+
+fn volume_directive(volume: u8) -> TDirective {
+    client_action("sound_set_level", json!({"new_level":volume.div_ceil(10),"new_percent_level":volume}))
+}
+
+pub(crate) fn set_station_volume(registry: &ConnectionRegistry, duid: &str, volume: u8) -> bool {
+    registry.send_one(duid, StationCommand::Directives { directives: vec![volume_directive(volume)] })
+}
+
+/// Stop all music on this station, including a generator that has not emitted
+/// its first track or a Spotify source that would send the next track later.
+pub async fn stop_music(
+    registry: &ConnectionRegistry,
+    remote: &RemoteServers,
+    duid: &str,
+) -> Result<PlayerReceipt, PlayerError> {
+    use axum::http::StatusCode;
+    let delivered = registry.send(duid, StationCommand::Directives {
+        directives: vec![client_action("audio_stop", json!({}))],
+    });
+    let stop_generated = async {
+        if remote.owns("stop_music_radio") {
+            let args = Some(json!({}));
+            let metadata = json!({"serverType":"quasar", "deviceId":duid});
+            let result = remote.call_by_name("stop_music_radio", &args, duid, &metadata).await
+                .ok().and_then(|body| serde_json::from_str::<Value>(&body).ok());
+            if !result.is_some_and(|value| value["duid"] == duid && value["ok"] != false) {
+                return Err(PlayerError(StatusCode::BAD_GATEWAY, "Генератор не подтвердил остановку"));
+            }
+        }
+        Ok(())
+    };
+    let stop_bridge = async {
+        if remote.owns("speaker_player_resume") {
+            match remote.player_music(duid, &HashMap::new(), Some(&json!({"action":"stop_station_music"}))).await {
+                Ok(value) if value["duid"] == duid && value["stopped"] == true => (),
+                // A configured bridge may belong to a different station.
+                Err((StatusCode::SERVICE_UNAVAILABLE, _)) => (),
+                _ => return Err(PlayerError(StatusCode::BAD_GATEWAY, "Музыкальный мост не подтвердил остановку")),
+            }
+        }
+        Ok(())
+    };
+    let (generated, bridge) = tokio::join!(stop_generated, stop_bridge);
+    generated?;
+    bridge?;
+    if delivered == 0 {
+        return Err(PlayerError(StatusCode::CONFLICT, "Колонка не подключена, остановка воспроизведения не подтверждена"));
+    }
+    Ok(PlayerReceipt { delivered, result: "Команда остановки отправлена".into() })
 }
 
 fn client_action(name: &str, payload: Value) -> TDirective {

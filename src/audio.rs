@@ -96,9 +96,14 @@ pub async fn ogg_to_wav(ogg: &[u8]) -> Result<Vec<u8>> {
         .collect::<Vec<_>>();
     let pcm = run_buffered(&arguments, ogg).await?;
 
-    let mut wav = wav_header(pcm.len(), 16_000);
-    wav.extend_from_slice(&pcm);
-    Ok(wav)
+    Ok(pcm_to_wav(&pcm, 16_000))
+}
+
+/// Wraps 16-bit little-endian mono PCM for playback in a WAV player.
+pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let mut wav = wav_header(pcm.len(), sample_rate);
+    wav.extend_from_slice(pcm);
+    wav
 }
 
 fn wav_header(data_length: usize, sample_rate: u32) -> Vec<u8> {

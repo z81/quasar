@@ -76,7 +76,7 @@ class Engine:
         model.lora_names = []
         return StableAudioModel(model, config, device, True)
 
-    def generate(self, prompt: str, duration: int):
+    def generate(self, prompt: str, duration: int, stopped):
         import numpy as np
         import soundfile as sf
 
@@ -84,7 +84,14 @@ class Engine:
         name = secrets.token_hex(16)
         wav = self.directory / f"{name}.wav"
         mp3 = self.directory / f"{name}.mp3"
-        audio = self.model.generate(prompt=prompt, duration=duration, steps=8, chunked_decode=True)
+        def check_stopped(_step=None):
+            if stopped.is_set():
+                raise InterruptedError("Generation stopped")
+
+        check_stopped()
+        audio = self.model.generate(prompt=prompt, duration=duration, steps=8, chunked_decode=True,
+                                    callback=check_stopped)
+        check_stopped()
         samples = audio[0].float().cpu().transpose(0, 1).numpy()
         if not np.isfinite(samples).all() or np.max(np.abs(samples)) < 0.00001:
             raise RuntimeError("Модель вернула пустой или повреждённый звук")

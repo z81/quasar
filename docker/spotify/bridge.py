@@ -371,12 +371,14 @@ class Bridge:
         self.station = Station()
         self.listener = None
         self.state = "stopped"
+        self.spotify_silenced = False
         # librespot's state events so far, to wait for the next one
         self.state_changes = 0
         # the last track played to its end / the stream jumped since (a skip, a seek)
         self.played_out = False
         self.jumped = False
         self.track = None
+        self.scheduled_track = None
         self.covers = CoverCache()
         self.last_play_push = None
         self.librespot_status = "starting"
@@ -544,7 +546,7 @@ class Bridge:
 
     def taking(self, listener):
         """Whether librespot's sound goes on to this listener (under the lock)"""
-        if not listener or listener.closed or self.airplay == "playing":
+        if not listener or listener.closed or self.airplay == "playing" or self.spotify_silenced:
             return False
         return not listener.stalled or (self.api is not None and time.monotonic() - listener.stalled_at < HOLD_AFTER)
 
@@ -570,6 +572,7 @@ class Bridge:
             if self.listener:
                 self.listener.closed = True
             self.listener = listener
+            stream_id = self.station.stream_id
             self.lock.notify_all()
         log.info("the station %s listens", listener.address)
         connection = handler.connection
@@ -606,6 +609,8 @@ class Bridge:
                 listener.closed = True
                 if self.listener is listener:
                     self.listener = None
+                    if self.station.stream_id == stream_id:
+                        self.station.playing = False
                 self.lock.notify_all()
 
     def station_paused(self, listener):
@@ -653,6 +658,7 @@ class Bridge:
             started = self.airplay is None
             if started:
                 self.airplay = "playing"
+                self.scheduled_track = None
                 self.events.append(f"{time.strftime('%H:%M:%S')} AirPlay")
             playing, spotify = self.airplay == "playing", self.state == "playing"
         if started:
@@ -712,6 +718,13 @@ class Bridge:
         with self.lock:
             if event != "position_correction":
                 self.events.append(f"{time.strftime('%H:%M:%S')} {event}")
+            # While Spotify switches songs, late events for the previous song can
+            # still arrive. Only retire an occurrence after seeing its own track.
+            if self.scheduled_track and self.track and self.track.get("uri") == self.scheduled_track[1] and (
+                    event in ("paused", "stopped", "end_of_track", "session_disconnected")
+                    or event == "loading" and fields.get("TRACK_ID") and fields["TRACK_ID"] != self.track.get("id")
+                    or event == "track_changed" and fields.get("URI") != self.scheduled_track[1]):
+                self.scheduled_track = None
             if self.track and self.state == "playing" and event == "paused" and "POSITION_MS" not in fields:
                 self.track["position_ms"] = (self.track.get("position_ms") or 0) + max(
                     0, int((time.monotonic() - self.track.get("position_at", time.monotonic())) * 1000))
@@ -760,7 +773,10 @@ class Bridge:
             volume_steps = self.spotify_volume.follow(int(volume)) if volume.isdigit() else 0
             if event in ("playing", "paused", "stopped", "session_disconnected"):
                 self.state_changes += 1
-            state, airplay = self.state, self.airplay == "playing"
+            if event in ("paused", "stopped", "session_disconnected", "session_connected"):
+                self.spotify_silenced = False
+            state = "paused" if self.spotify_silenced else self.state
+            airplay = self.airplay == "playing"
             # what the station has buffered is stale after a jump: a new connection drops it
             restart = state == "playing" and event in ("playing", "seeked") and self.jumped
             if restart:
@@ -779,7 +795,7 @@ class Bridge:
                     self.last_play_push = time.monotonic()
             if not recent:
                 self.station.play()
-        elif event in ("paused", "stopped", "session_disconnected") and state != "playing" and not airplay:
+        elif event in ("paused", "stopped", "session_disconnected") and state != "playing" and not airplay and self.station.playing:
             self.station.pause()
 
     # the assistant's functions and state (alice-server's protocols)
@@ -792,8 +808,9 @@ class Bridge:
                 "hasResponse": True,
             },
             "spotify_play": {
-                "description": "Play music on this speaker from Spotify (has response). Without a query it resumes what was "
-                               "playing; with one it searches Spotify. Use it for any request to play or resume music.",
+                "description": "Play existing music from Spotify on this speaker. Search by track, artist, album or playlist; "
+                               "use a playlist for a genre or mood. Without a query, continue playback. "
+                               "Use this for catalog requests, not original music generation or AI radio.",
                 "arguments": {
                     "query": {"type": "string", "description": "What to play: a track, an artist, an album or a playlist, as the user named it"},
                     "type": {"type": "string", "enum": ["track", "artist", "album", "playlist"], "description": "What the query names; track if unclear"},
@@ -834,6 +851,8 @@ class Bridge:
     def play(self, query, kind):
         if not query:
             with self.lock:
+                self.spotify_silenced = False
+                self.lock.notify_all()
                 playing, airplay = self.state == "playing", self.airplay == "playing"
             if airplay or not self.api:
                 self.station.play()
@@ -849,8 +868,28 @@ class Bridge:
         found = self.api.find(query, kind)
         if not found:
             return f"error: в Spotify ничего не нашлось по запросу «{query}»"
-        self.api.call("play", found["uri"], kind)
+        self.play_selection(found["uri"], kind)
         return f"ok: включаю {found['title']}"
+
+    def play_selection(self, uri, kind):
+        with self.music.lock:
+            self.api.call("play", uri, kind)
+            with self.lock:
+                self.scheduled_track = None
+            self.unmute_selection()
+
+    def unmute_selection(self):
+        """An accepted selection may arrive before the previous stop's pause event."""
+        with self.lock:
+            if not self.spotify_silenced:
+                return
+            self.spotify_silenced = False
+            self.lock.notify_all()
+            playing = self.state == "playing" and self.airplay != "playing"
+            if playing:
+                self.last_play_push = time.monotonic()
+        if playing:
+            self.station.play()
 
     def transfer_to_station(self):
         with self.lock:
@@ -859,6 +898,7 @@ class Bridge:
         # librespot can come out of a transfer paused despite play: true.
         if self.wait_state_change(changes, 5) != "playing":
             self.api.call("resume")
+        self.unmute_selection()
 
     def wait_state_change(self, changes, seconds):
         """librespot's state after its next change past `changes`, or as it is after `seconds`"""
@@ -866,11 +906,18 @@ class Bridge:
             self.lock.wait_for(lambda: self.state_changes > changes, seconds)
             return self.state
 
+    def audible_state(self):
+        """Playback heard on the station (under self.lock)."""
+        state = "playing" if self.airplay == "playing" else ("paused" if self.spotify_silenced else self.state)
+        if state == "playing" and self.listener and self.listener.stalled:
+            return "paused"
+        return state
+
     def now_playing(self):
         with self.lock:
-            track, state, airplay = self.track, self.state, self.airplay == "playing"
+            track, state, airplay = self.track, self.audible_state(), self.airplay == "playing"
         if airplay:
-            return "На колонке играет звук по AirPlay"
+            return "На колонке играет звук по AirPlay" if state == "playing" else "AirPlay на паузе"
         if not track or state == "stopped":
             return "В Spotify на колонке сейчас ничего не играет"
         title = f"«{track['name']}» — {track['artists']}" if track["artists"] else f"«{track['name']}»"
@@ -879,9 +926,7 @@ class Bridge:
     def state_entries(self):
         with self.lock:
             airplay = self.airplay == "playing"
-            state = "playing" if airplay else self.state
-            if state == "playing" and self.listener and self.listener.stalled:
-                state = "paused"
+            state = self.audible_state()
             track = self.track if not airplay and state != "stopped" else None
             player = {
                 "duid": STATION_ID,
@@ -1041,7 +1086,7 @@ class SpotifyApi:
 
     def request(self, method, path, query=None, body=None):
         if time.monotonic() < self.retry_after:
-            raise SpotifyError("Spotify ограничил частоту запросов; повторите позже")
+            raise SpotifyError("Spotify ограничил частоту запросов; повторите позже", 429)
         url = f"{self.api}{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
         try:
             return http_json(method, url, body=body, proxy=PROXY, timeout=4,
@@ -1191,7 +1236,7 @@ class MusicService:
         with self.owner.lock:
             track = dict(self.owner.track or {})
             active = self.owner.airplay != "playing" and self.owner.state != "stopped"
-            playing = active and self.owner.state == "playing"
+            playing = active and self.owner.state == "playing" and not self.owner.spotify_silenced
             position_clock = time.monotonic()
             if self.owner.listener and self.owner.listener.stalled:
                 playing = False
@@ -1201,7 +1246,7 @@ class MusicService:
                         "source": "AirPlay" if self.owner.airplay == "playing" else "Spotify"}
             position = track.get("position_ms")
             duration = track.get("duration_ms")
-            if position is not None and self.owner.state == "playing":
+            if position is not None and playing:
                 position += max(0, int((position_clock - track.get("position_at", position_clock)) * 1000))
             if position is not None and duration is not None:
                 position = min(position, duration)
@@ -1223,7 +1268,7 @@ class MusicService:
 
     def read(self, operation, query):
         if operation == "identity":
-            return {"duid": STATION_ID}
+            return {"duid": STATION_ID, "scheduled_playback": True}
         if operation == "status":
             result = self.local()
             result.update({"authorization": self.authorization(), "capabilities": {}, "shuffle": None, "repeat": None})
@@ -1320,8 +1365,88 @@ class MusicService:
             raise SpotifyError("Нужен Spotify URI трека")
         return value
 
+    def schedule_action(self, body):
+        run_id = body.get("run_id")
+        if not isinstance(run_id, str) or not 1 <= len(run_id) <= 64:
+            raise SpotifyError("Нужен идентификатор срабатывания расписания")
+        with self.lock:
+            with self.owner.lock:
+                current = self.owner.scheduled_track
+                if body["action"] == "schedule_status":
+                    phase = "ended"
+                    if current and current[0] == run_id:
+                        listener = self.owner.listener
+                        playing = (self.owner.state == "playing" and self.owner.track
+                                   and self.owner.track.get("uri") == current[1]
+                                   and listener and not listener.stalled and not listener.closed)
+                        phase = "playing" if playing else "starting"
+                    return {"duid": STATION_ID, "phase": phase}
+            if body["action"] == "schedule_play":
+                uri = self.track_uri(body.get("uri"))
+                if current and current[:2] == (run_id, uri):
+                    return {"duid": STATION_ID, "started": True}
+                try:
+                    api = self.require_api()
+                    api.device_id()
+                except SpotifyError as error:
+                    return {"duid": STATION_ID, "started": False, "error": str(error)}
+                try:
+                    api.call("play", uri, "track")
+                except SpotifyError as error:
+                    if error.status and 400 <= error.status < 500 and error.status != 408:
+                        return {"duid": STATION_ID, "started": False, "error": str(error)}
+                    # A lost response may follow a successful play. Its cleanup must
+                    # still be able to stop this occurrence without starting a fallback.
+                    with self.owner.lock:
+                        self.owner.scheduled_track = (run_id, uri, time.monotonic())
+                    raise
+                with self.owner.lock:
+                    self.owner.scheduled_track = (run_id, uri, time.monotonic())
+                self.owner.unmute_selection()
+                self.cache.clear()
+                return {"duid": STATION_ID, "started": True}
+
+            if current and current[0] == run_id:
+                api = self.require_api()
+                playback = self.playback(fresh=True, station_only=False)
+                same_track = ((playback.get("device") or {}).get("id") == api.device_id()
+                              and (playback.get("item") or {}).get("uri") == current[1])
+                with self.owner.lock:
+                    still_owned = self.owner.scheduled_track == current
+                if still_owned and same_track and playback.get("is_playing"):
+                    api.call("pause")
+                elif still_owned and time.monotonic() - current[2] < 10:
+                    # Spotify accepted play but its playback view may still show the
+                    # previous item. Let the scheduler retry this stop once it settles.
+                    raise SpotifyError("Spotify ещё обновляет состояние воспроизведения")
+                with self.owner.lock:
+                    if self.owner.scheduled_track == current:
+                        self.owner.scheduled_track = None
+                self.cache.clear()
+            return {"duid": STATION_ID, "stopped": True}
+
     def action(self, body):
         action = body.get("action")
+        if action == "stop_station_music":
+            # Only the bridge serving this DUID receives this request. Dropping
+            # the station listener also stops feeding librespot without OAuth.
+            with self.lock:
+                with self.owner.lock:
+                    airplay = self.owner.airplay == "playing"
+                    spotify = self.owner.state == "playing"
+                    self.owner.spotify_silenced = spotify
+                    if airplay:
+                        self.owner.airplay = "ignored"
+                    if self.owner.listener:
+                        self.owner.listener.closed = True
+                    self.owner.station.playing = False
+                    self.owner.lock.notify_all()
+                if spotify and self.owner.api and self.owner.api.connected():
+                    self.owner.api.call("pause")
+                self.cache.clear()
+            return {"duid": STATION_ID, "stopped": True}
+        if action in ("schedule_play", "schedule_stop", "schedule_status"):
+            return self.schedule_action(body)
         if action in ("authorize", "authorize_start", "authorize_callback"):
             if not self.owner.api:
                 raise SpotifyError("Spotify API не настроен: используются существующие SPOTIFY_CLIENT_ID и SPOTIFY_CLIENT_SECRET.")
@@ -1349,7 +1474,7 @@ class MusicService:
                     raise SpotifyError("Трек сменился. Дождитесь обновления плеера и повторите действие.")
                 self.owner.transfer_to_station()
             elif action == "play":
-                api.call("play", self.track_uri(body.get("uri")), "track")
+                self.owner.play_selection(self.track_uri(body.get("uri")), "track")
             elif action in ("seek", "shuffle", "repeat", "queue_add"):
                 playback = self.playback(fresh=True)
                 if (playback.get("device") or {}).get("is_restricted"):

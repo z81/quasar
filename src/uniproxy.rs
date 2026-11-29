@@ -66,6 +66,7 @@ pub struct UniproxyContext {
     pub whisper_tts: Option<crate::openrouter::OpenRouter>,
     /// Local OpenAI-compatible normal TTS (LOCAL_TTS_URL)
     pub local_tts: Option<crate::openrouter::OpenRouter>,
+    pub recent_voices: Arc<crate::tts_library::RecentVoices>,
     /// Local VoiceDesign TTS for free-text styles (DESIGN_TTS_URL)
     pub design_tts: Option<crate::openrouter::OpenRouter>,
     /// Local whisper.cpp server refining the final transcript (WHISPER_STT_URL)
@@ -93,10 +94,15 @@ impl UniproxyContext {
     }
 
     pub fn processor_ready(&self) -> bool {
-        self.config.anthropic.as_ref().map_or_else(
-            || !self.config.openrouter_api_key.is_empty(),
-            |config| !config.api_key.is_empty(),
-        )
+        if let Some(config) = &self.config.anthropic {
+            !config.api_key.is_empty()
+        } else if let Some(config) = &self.config.codex {
+            !config.token.is_empty()
+        } else if let Some(config) = &self.config.opencode {
+            !config.api_key.is_empty()
+        } else {
+            !self.config.openrouter_api_key.is_empty()
+        }
     }
 
     /// The functions a new dialog gets: the station's, the function
@@ -130,12 +136,13 @@ pub async fn handle_socket(
     runtime: Arc<crate::runtime::Runtime>,
     device_id: String,
     registry: ConnectionRegistry,
+    control: Arc<crate::control::Control>,
 ) {
     let (sink, mut receiver) = socket.split();
     let (outbox, mut writer) = outbox::spawn_writer(sink);
     let (command_sender, mut commands) = mpsc::unbounded_channel::<StationCommand>();
     let connection_id = registry.register(&device_id, command_sender);
-    let mut connection = Connection::new(runtime, outbox, device_id.clone(), registry.clone(), connection_id);
+    let mut connection = Connection::new(runtime, outbox, device_id.clone(), registry.clone(), connection_id, control);
 
     loop {
         tokio::select! {
@@ -232,6 +239,7 @@ impl VoiceInput {
 }
 
 struct Connection {
+    control: Arc<crate::control::Control>,
     runtime: Arc<crate::runtime::Runtime>,
     context: Arc<UniproxyContext>,
     outbox: Outbox,
@@ -263,7 +271,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(runtime: Arc<crate::runtime::Runtime>, outbox: Outbox, device_id: String, registry: ConnectionRegistry, connection_id: u64) -> Self {
+    fn new(runtime: Arc<crate::runtime::Runtime>, outbox: Outbox, device_id: String, registry: ConnectionRegistry, connection_id: u64, control: Arc<crate::control::Control>) -> Self {
         let context = runtime.snapshot();
         let (alarm_events, mut observations) = mpsc::unbounded_channel();
         let schedules = context.schedules.clone();
@@ -275,6 +283,7 @@ impl Connection {
             }
         });
         Self {
+            control,
             runtime,
             context,
             outbox,
@@ -735,12 +744,12 @@ impl Connection {
     fn request(&self, target: ResponseTarget, zone: Zone) -> Request {
         let feedback = self.dialog.feedback(&target.dialog_id);
         Request {
+            control: self.control.clone(),
             feedback,
             context: self.context.clone(),
             outbox: self.outbox.clone(),
             dialog: self.dialog.clone(),
             target,
-            speech_end: None,
             zone,
             live_context: None,
             device_id: self.device_id.clone(),

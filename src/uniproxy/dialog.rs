@@ -62,6 +62,8 @@ struct Dialog {
     answers: Option<Answers>,
     /// Frozen for all streamed/continued parts of the current answer.
     speech_style: SpeechStyle,
+    /// Retained until the first spoken part, including across a station continue request.
+    speech_end: Option<Arc<SpeechEnd>>,
     /// The voice chosen for this voice input; Auto resolves it from the detector.
     auto_style: Option<SpeechStyle>,
 }
@@ -136,6 +138,8 @@ impl DialogSlot {
             let names_other = station_dialog_id.is_some_and(|id| !id.is_empty() && id != dialog.id);
             if dialog.awaiting_input && !names_other && Arc::ptr_eq(&dialog.context, context) {
                 dialog.awaiting_input = false;
+                dialog.feedback = None;
+                dialog.speech_end = None;
                 return (dialog.id.clone(), dialog.agent.clone());
             }
         }
@@ -156,6 +160,7 @@ impl DialogSlot {
                     dialog.id = Uuid::new_v4().to_string();
                 }
                 dialog.awaiting_input = false;
+                dialog.speech_end = None;
                 (dialog.id.clone(), dialog.agent.clone())
             }
             None => open(&mut slot, context, zone),
@@ -220,6 +225,7 @@ fn open(slot: &mut Option<Dialog>, context: &Arc<UniproxyContext>, zone: &Zone) 
         answers: None,
         speech_style: SpeechStyle::Normal,
         auto_style: None,
+        speech_end: None,
     };
     tracing::info!("dialog {} started", dialog.id);
     let opened = (dialog.id.clone(), dialog.agent.clone());
@@ -266,14 +272,12 @@ pub struct Utterance {
 
 /// A request of the station and what answering it needs
 pub struct Request {
+    pub control: Arc<crate::control::Control>,
     pub feedback: Option<crate::control::CommandFeedback>,
     pub context: Arc<UniproxyContext>,
     pub outbox: Outbox,
     pub dialog: DialogSlot,
     pub target: ResponseTarget,
-    /// A voice request: when the user stopped speaking, for the latency of
-    /// the answer's first audio
-    pub speech_end: Option<SpeechEnd>,
     /// The station's time zone, for the time in the LLM's state
     pub zone: Zone,
     /// The MCP servers' live context for the turn's state, already on its way
@@ -284,6 +288,16 @@ pub struct Request {
 }
 
 impl Request {
+    async fn track_turn(&mut self, action: &str, text: &str) {
+        match self.control.create(&self.device_id, &self.device_id, action, serde_json::json!({"eventText": text})).await {
+            Ok(feedback) => {
+                self.dialog.set_feedback(&self.target.dialog_id, Some(feedback.clone()));
+                self.feedback = Some(feedback);
+            }
+            Err(error) => tracing::warn!("cannot store dialog turn: {error}"),
+        }
+    }
+
     /// VoiceInput: transcribe, report the recognition, answer through the agent
     pub async fn answer_voice(mut self, agent: Arc<Agent>, utterance: Utterance) {
         let Utterance { ogg, biometry, recognition, ended_at, endpoint, enrollment_token } = utterance;
@@ -297,12 +311,15 @@ impl Request {
             self.answer_tts(message).await;
             return;
         }
+        self.track_turn("voice", "").await;
+        let _guard = self.feedback.as_ref().map(crate::control::FeedbackGuard::new);
         if self.context.gigastt.is_none() && self.context.config.openrouter_api_key.is_empty() {
+            if let Some(feedback) = &self.feedback { feedback.failed("Распознавание речи не настроено").await; }
             self.answer_tts("Сначала настройте распознавание речи в пульте Quasar.".to_owned()).await;
             return;
         }
         let ended_by_gigastt = endpoint.is_some();
-        let (Transcript { text, speech_ended_at }, speaker, detection) = tokio::join!(
+        let ((Transcript { text, speech_ended_at }, provider, stt_latency), speaker, detection) = tokio::join!(
             transcribe(&self.context, recognition, &ogg, ended_at, endpoint),
             self.context.speakers.process(self.context.config.speaker_embedding_url.as_deref(), &self.device_id, &ogg, None),
             async {
@@ -324,14 +341,19 @@ impl Request {
                 return;
             }
         };
+        if let Some(feedback) = &self.feedback {
+            feedback.recognized(&text, provider, stt_latency).await;
+        }
         // at gigastt's end of utterance the station got its AsrResult already
         if !ended_by_gigastt {
             if let Err(error) = self.outbox.asr_result(&text, &self.target.reference_message_id) {
+                if let Some(feedback) = &self.feedback { feedback.failed("Не удалось отправить результат распознавания").await; }
                 tracing::warn!("{error:#}");
                 return;
             }
         }
         if text.is_empty() {
+            if let Some(feedback) = &self.feedback { feedback.failed("Текст не распознан").await; }
             // nothing recognized: close the request with an empty answer so the station does not wait for one
             report(self.outbox.empty_response(&self.target));
             self.dialog.finish_turn(&self.target.dialog_id, false);
@@ -368,7 +390,9 @@ impl Request {
         let mut metadata = InputMetadata::new(biometry.get());
         metadata.speaker = speaker;
         let agent = self.dialog.for_speaker(&self.target.dialog_id, metadata.speaker.as_ref().map(|s| s.id.as_str()), &self.context, &self.zone, &agent);
-        self.speech_end = Some(SpeechEnd { speech: speech_ended_at, utterance: ended_at });
+        if let Some(dialog) = self.dialog.lock().as_mut().filter(|dialog| dialog.id == self.target.dialog_id) {
+            dialog.speech_end = Some(Arc::new(SpeechEnd::new(speech_ended_at, ended_at)));
+        }
         let live_context = self.live_context.take();
         self.answer_with_agent(&agent, AgentTurn { external_event: false, text }, &metadata, live_context).await;
     }
@@ -384,6 +408,7 @@ impl Request {
 
     /// TextInput with text pushed through the API as if the user said it
     pub async fn answer_utterance(mut self, agent: Arc<Agent>, text: String) {
+        if self.feedback.is_none() { self.track_turn("push-text", &text).await; }
         self.dialog.set_auto_style(&self.target.dialog_id, None);
         let agent = self.dialog.for_speaker(&self.target.dialog_id, None, &self.context, &self.zone, &agent);
         let metadata = InputMetadata::new(None);
@@ -445,6 +470,7 @@ impl Request {
                     style,
                     None,
                     None,
+                    self.feedback.as_ref(),
                 )
                 .await;
                 if let Some(feedback) = &self.feedback {
@@ -564,7 +590,7 @@ impl Request {
         let _guard = self.feedback.as_ref().map(crate::control::FeedbackGuard::new);
         if let Some(feedback)=&self.feedback { feedback.running().await; }
         if !turn.external_event && is_alarm_stop(&turn.text) {
-            match crate::schedule_tool::stop_active(&self.context.schedules, &self.device_id).await {
+            match self.context.schedules.stop_all(&self.device_id).await {
                 Ok(Some(_)) => {
                     if let Some(feedback) = &self.feedback {
                         feedback.action("stop_alarm", "completed", Some("Остановка звонка запрошена")).await;
@@ -621,7 +647,22 @@ impl Request {
         let mut metadata_json = metadata.to_json();
         metadata_json["deviceId"] = serde_json::json!(self.device_id);
         let session_id = agent.session_id().to_string();
-        let state = dialog_state(&self.context, &session_id, metadata, &metadata_json, &self.zone, live_context).await;
+        let context_started = Instant::now();
+        let (mut state, source) = tokio::join!(
+            dialog_state(&self.context, &session_id, metadata, &metadata_json, &self.zone, live_context),
+            crate::station_preferences::music_source::load(&self.control.storage, &self.device_id),
+        );
+        let source = source.unwrap_or_else(|error| {
+            tracing::warn!("cannot read station music source: {error}");
+            crate::station_preferences::music_source::MusicSource::Ask
+        });
+        state.insert("default_music_source".into(), (
+            "Источник для новой неоднозначной просьбы о музыке на этой колонке".into(),
+            source.as_str().into(),
+        ));
+        if let Some(feedback) = &self.feedback {
+            feedback.timing("Подготовка контекста", context_started.elapsed()).await;
+        }
         let state_prompt = self.context.prompt_generator.generate_state(&state).unwrap_or_else(|error| {
             tracing::error!("failed to render the state prompt: {error:#}");
             String::new()
@@ -641,6 +682,7 @@ impl Request {
             .run_turn(
                 turn,
                 state_prompt,
+                source.as_str(),
                 &executor,
                 &parts,
                 self.feedback.as_ref(),
@@ -746,6 +788,10 @@ impl Request {
                     .await;
             }
         }
+        let speech_end = if speaks {
+            self.dialog.lock().as_ref().filter(|dialog| dialog.id == self.target.dialog_id)
+                .and_then(|dialog| dialog.speech_end.clone())
+        } else { None };
         if part.finished {
             self.dialog.finish_turn(&self.target.dialog_id, part.should_listen);
         }
@@ -762,10 +808,11 @@ impl Request {
                     &self.outbox,
                     &text,
                     reference_message_id,
-                    self.speech_end,
+                    speech_end.as_deref(),
                     style,
                     voice.as_deref(),
                     design_style.as_deref(),
+                    self.feedback.as_ref(),
                 )
                 .await
             }
@@ -775,10 +822,11 @@ impl Request {
                     &self.outbox,
                     chunks,
                     reference_message_id,
-                    self.speech_end,
+                    speech_end.as_deref(),
                     style,
                     voice.as_deref(),
                     design_style.as_deref(),
+                    self.feedback.as_ref(),
                 )
                 .await
             }
@@ -816,7 +864,7 @@ async fn transcribe(
     ogg: &[u8],
     ended_at: Instant,
     endpoint: Option<Endpoint>,
-) -> Transcript {
+) -> (Transcript, String, Duration) {
     let buffered = |text| Transcript { text, speech_ended_at: None };
     let (mut transcript, provider) = match recognition {
         Some(recognition) => match recognition.finish(FINAL_TRANSCRIPT_WAIT.saturating_sub(ended_at.elapsed())).await {
@@ -856,7 +904,7 @@ async fn transcribe(
         "transcribed by {provider} {} ms after the end of the utterance",
         ended_at.elapsed().as_millis(),
     );
-    transcript
+    (transcript, provider, ended_at.elapsed())
 }
 
 /// Transcribes the whole buffered utterance with OpenRouter; failures count as "nothing heard"
@@ -952,12 +1000,15 @@ impl RemoteExecutor {
         let registry = self.registry.clone();
         let device_id = self.device_id.clone();
         Box::pin(async move {
+            let started = Instant::now();
             let name = call.name.clone();
             // a function server's own function wins over an MCP prefix
             let result = if call.name == "get_weather" {
                 crate::weather_tool::call(&weather, &device_id, call.arguments.as_ref()).await
             } else if crate::schedule_tool::handles(&call.name) {
-                crate::schedule_tool::call(&schedules, &registry, &device_id, &call.name, call.arguments.as_ref()).await
+                crate::schedule_tool::call(&schedules, &registry, &remote, &device_id, &call.name, call.arguments.as_ref()).await
+            } else if call.name == "music_sleep_timer" {
+                crate::music_sleep::voice(&schedules.sleep, &registry, &device_id, call.arguments.as_ref()).await
             } else if crate::timer_tool::handles(&call.name) {
                 crate::timer_tool::call(&schedules, &registry, &device_id, &call.name, call.arguments.as_ref()).await
             } else if !remote.owns(&call.name) && mcp.routes(&call.name) {
@@ -975,12 +1026,16 @@ impl RemoteExecutor {
                 }
             };
             if let Some(feedback) = feedback {
-                let status = if result.trim_start().to_lowercase().starts_with("error:") {
+                let function_error = result.trim_start().to_lowercase().starts_with("error:")
+                    || serde_json::from_str::<Value>(&result).is_ok_and(|reply| reply["ok"] == false);
+                let status = if function_error {
                     "failed"
                 } else {
                     "completed"
                 };
+                let duration = started.elapsed();
                 feedback.action(&name, status, Some(&result)).await;
+                feedback.timing(&format!("Функция · {name}"), duration).await;
             }
             result
         })

@@ -162,6 +162,7 @@ async fn prepare(
         functions.insert("get_weather".to_string(), crate::weather_tool::definition());
         functions.extend(crate::schedule_tool::definitions());
         functions.extend(crate::timer_tool::definitions());
+        functions.insert("music_sleep_timer".into(), crate::music_sleep::definition());
         // A broken integration should not prevent saving its replacement. Bound
         // total preparation even when several servers are offline.
         match tokio::time::timeout(std::time::Duration::from_secs(10), remote.functions()).await {
@@ -223,6 +224,10 @@ async fn prepare(
         whisper,
         whisper_tts,
         local_tts,
+        recent_voices: previous
+            .filter(|old| old.config.local_tts_url == config.local_tts_url)
+            .map(|old| old.recent_voices.clone())
+            .unwrap_or_default(),
         design_tts,
         whisper_stt,
         detector,

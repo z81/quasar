@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 use serde_json::json;
 
-use super::{mutate, time, PanelData, Schedule, WEEKDAYS};
+use super::{music::{PreviewButton, SoundPicker, WakeVolume}, mutate, time, AlarmVolume, PanelData, Schedule, ScheduleMusic, WEEKDAYS};
 use crate::api;
 use crate::icons::Icon;
 use crate::state::ControlState;
@@ -11,6 +11,8 @@ struct Draft {
     kind: String,
     title: String,
     text: String,
+    music: Option<ScheduleMusic>,
+    volume: Option<AlarmVolume>,
     time: String,
     date: String,
     weekdays: Vec<u8>,
@@ -26,6 +28,8 @@ impl Draft {
                 kind: item.kind.clone(),
                 title: item.title.clone(),
                 text: item.text.clone(),
+                music: item.music.clone(),
+                volume: item.volume,
                 time: item.time.clone(),
                 date: item
                     .date
@@ -50,6 +54,8 @@ impl Draft {
             kind: "alarm".to_string(),
             title: String::new(),
             text: String::new(),
+            music: None,
+            volume: None,
             time: "07:00".to_string(),
             date: time::tomorrow(now, &timezone),
             weekdays: vec![1, 2, 3, 4, 5],
@@ -59,11 +65,19 @@ impl Draft {
         }
     }
 
-    fn valid(&self) -> bool {
+    fn valid(&self, native_alarm_supported: Option<bool>) -> bool {
         !self.title.trim().is_empty()
             && self.title.trim().chars().count() <= 120
             && !self.time.is_empty()
             && !self.timezone.trim().is_empty()
+            && (self.kind != "alarm"
+                || native_alarm_supported != Some(false)
+                || self.music.is_some())
+            && self
+                .music
+                .as_ref()
+                .is_none_or(|music| !music.track_id.is_empty())
+            && (self.kind != "alarm" || self.volume.is_none_or(|v| v.start <= v.target))
             && (self.kind != "reminder" || !self.text.trim().is_empty())
             && if self.repeat {
                 !self.weekdays.is_empty()
@@ -94,7 +108,7 @@ pub(super) fn ScheduleEditor(
     let editing = initial.is_some();
     let value = draft();
     let busy = (data.busy)();
-    let alarm_unavailable = native_alarm_supported == Some(false);
+    let submit_duid = duid.clone();
     rsx! {
         section { class: "card settings-card schedule-editor", aria_label: "Создание или изменение расписания", onmounted: move |event| async move {
             if editing { let _ = event.scroll_to(dioxus::html::ScrollBehavior::Instant).await; }
@@ -105,18 +119,17 @@ pub(super) fn ScheduleEditor(
             }
             h2 { if editing { "Уточним планы." } else { "Всё вовремя." } }
             p { class: "settings-intro", "Выберите время — колонка подаст сигнал или произнесёт ваше напоминание." }
-            if alarm_unavailable { p { class: "schedule-error", role: "status", "Колонка не поддерживает сигнал будильника. Голосовые напоминания доступны." } }
             form { onsubmit: move |event| {
                 event.prevent_default();
                 let value=draft();
-                if !value.valid() || busy || (alarm_unavailable && value.kind=="alarm") { return; }
-                let body=json!({"kind":value.kind,"title":value.title.trim(),"text":value.text.trim(),"time":value.time,"date":if value.repeat {None}else{Some(value.date)},"weekdays":if value.repeat{value.weekdays}else{Vec::new()},"timezone":value.timezone.trim(),"enabled":value.enabled});
+                if !value.valid(native_alarm_supported) || busy { return; }
+                let body=json!({"kind":value.kind,"title":value.title.trim(),"text":value.text.trim(),"music":value.music,"volume":if value.kind=="alarm" {value.volume} else {None},"time":value.time,"date":if value.repeat {None}else{Some(value.date)},"weekdays":if value.repeat{value.weekdays}else{Vec::new()},"timezone":value.timezone.trim(),"enabled":value.enabled});
                 let (method,suffix)=initial_id.as_ref().map(|id|("PUT",format!("/{}",api::encoded(id)))).unwrap_or(("POST",String::new()));
-                mutate(state,duid.clone(),data,method,suffix,Some(body),true);
+                mutate(state,submit_duid.clone(),data,method,suffix,Some(body),true);
             },
                 div { class: "schedule-kind-tabs", role: "group", aria_label: "Тип расписания",
                     for (kind,label,icon) in [("alarm","Будильник","alarm"),("reminder","Напоминание","bell")] {
-                        button { r#type: "button", class: if value.kind==kind { "schedule-kind chosen" }else{"schedule-kind"}, aria_pressed: value.kind==kind, disabled: busy || (alarm_unavailable && kind=="alarm"), onclick: move |_| draft.write().kind=kind.to_string(), Icon { name: icon, size: 16 } "{label}" }
+                        button { r#type: "button", class: if value.kind==kind { "schedule-kind chosen" }else{"schedule-kind"}, aria_pressed: value.kind==kind, disabled: busy, onclick: move |_| draft.write().kind=kind.to_string(), Icon { name: icon, size: 16 } "{label}" }
                     }
                 }
                 label { class: "form-field", span { "Название" }
@@ -126,6 +139,18 @@ pub(super) fn ScheduleEditor(
                     label { class: "form-field", span { "Что сказать" }
                         textarea { required: true, maxlength: "1000", value: "{value.text}", placeholder: "Пора выходить на встречу", disabled: busy, oninput: move |event| draft.write().text=event.value() }
                     }
+                }
+                div { class: "form-field",
+                    SoundPicker { state, duid: duid.clone(), alarm: value.kind=="alarm", music: value.music.clone(), disabled: busy,
+                        onchange: move |music| draft.write().music=music
+                    }
+                    if value.kind=="alarm" && native_alarm_supported==Some(false) && value.music.is_none() {
+                        p { class: "form-feedback failure", role: "status", "Эта колонка не поддерживает стандартный сигнал будильника. Выберите трек." }
+                    }
+                }
+                if value.kind == "alarm" {
+                    WakeVolume { volume: value.volume, disabled: busy, onchange: move |volume| draft.write().volume=volume }
+                    PreviewButton { state, duid, music: value.music.clone(), volume: value.volume, disabled: busy }
                 }
                 div { class: "form-columns schedule-time-inputs",
                     label { class: "form-field", span { "Время" } input { r#type: "time", required: true, step: "60", value: "{value.time}", disabled: busy, oninput: move |event| draft.write().time=event.value() } }
@@ -154,7 +179,7 @@ pub(super) fn ScheduleEditor(
                 }
                 datalist { id: "schedule-timezones", for zone in ["Europe/Moscow","Europe/Kaliningrad","Europe/Samara","Asia/Yekaterinburg","Asia/Novosibirsk","Asia/Krasnoyarsk","Asia/Irkutsk","Asia/Yakutsk","Asia/Vladivostok","Asia/Kamchatka","Europe/Berlin","Asia/Tbilisi","UTC"] { option { value: zone } } }
                 label { class: "toggle-field", span { strong { "Включено" } small { "Выключенное расписание сохранится без запуска." } } input { r#type: "checkbox", checked: value.enabled, disabled: busy, onchange: move |event| draft.write().enabled=event.checked() } }
-                div { class: "settings-actions", button { class: "button primary", r#type: "submit", disabled: busy || !value.valid() || (alarm_unavailable && value.kind=="alarm"),
+                div { class: "settings-actions", button { class: "button primary", r#type: "submit", disabled: busy || !value.valid(native_alarm_supported),
                     if busy { span { class: "spinner" } "Сохраняем…" } else { Icon { name: "check", size: 16 } if editing { "Сохранить изменения" } else { "Добавить" } }
                 } }
             }

@@ -84,16 +84,32 @@ fn HistoryRow(state: ControlState, entry: Entry) -> Element {
             .read()
             .iter()
             .any(|device| device.duid == entry.duid && device.can_receive());
-    let can_save = !entry.path.ends_with("/player") && entry.path != "player";
+    let replayable = !entry.text.trim().is_empty();
+    let can_save = replayable && !entry.path.ends_with("/player") && entry.path != "player";
+    let station = state.devices.read().iter().find(|device| device.duid == entry.station)
+        .map(|device| device.name.clone()).unwrap_or_else(|| entry.station.clone());
     rsx! {
         article { class: "history-row",
             span { class: "entry-icon {class}", Icon { name: icon, size: 17 } }
             div { class: "entry-content",
-                p { class: "entry-text", "{entry.text}" }
-                div { class: "entry-meta", span { "{entry.label}" } span { "·" } span { "{entry.station}" } span { "·" } time { datetime: "{entry.created_at}", "{entry.time()}" } }
+                p { class: "entry-text", if replayable { "{entry.text}" } else { "Голосовая реплика" } }
+                div { class: "entry-meta", span { "{entry.label}" } span { "·" } span { "{station}" } span { "·" } time { datetime: "{entry.created_at}", "{entry.time()}" } }
                 if let Some(error) = &entry.error { p { class: "entry-error", "{error}" } }
                 if let Some(response) = &entry.response {
                     if !response.trim().is_empty() { div { class: "alice-answer", span { class: "answer-label", Icon { name: "spark", size: 13 } "АЛИСА" } p { "{response}" } } }
+                }
+                if !entry.timings.is_empty() {
+                    details {
+                        summary { "Разбор реплики" }
+                        dl { class: "entry-actions",
+                            for timing in &entry.timings {
+                                div { class: "action-result",
+                                    dt { class: "action-name", "{timing.label}" }
+                                    dd { class: "action-state", "{timing.elapsed_ms} мс" }
+                                }
+                            }
+                        }
+                    }
                 }
                 if !entry.actions.is_empty() {
                     div { class: "entry-actions",
@@ -110,7 +126,7 @@ fn HistoryRow(state: ControlState, entry: Entry) -> Element {
             div { class: "history-row-tools",
                 span { class: "delivery-status {class}", "{status}" }
                 if can_save { button { class: "icon-button", title: "Сохранить в избранное", aria_label: "Сохранить в избранное", onclick: move |_| api::save_favorite(state, saved.text.chars().take(80).collect(), saved.duid.clone(), saved.path.clone(), saved.body.clone()), Icon { name: "star", size: 16 } } }
-                button { class: "icon-button repeat-button", title: "Повторить команду", aria_label: "Повторить команду", disabled: !enabled, onclick: move |_| api::repeat(state, retry.clone()), Icon { name: "refresh", size: 16 } }
+                if replayable { button { class: "icon-button repeat-button", title: "Повторить команду", aria_label: "Повторить команду", disabled: !enabled, onclick: move |_| api::repeat(state, retry.clone()), Icon { name: "refresh", size: 16 } } }
             }
         }
     }

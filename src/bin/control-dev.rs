@@ -78,6 +78,8 @@ async fn main() -> Result<()> {
     };
     let app = control_ui::router()
         .route("/devices", get(forward))
+        .route("/home-assistant", get(forward))
+        .route("/devices/{duid}/automations/{action}", any(forward))
         .route("/devices/{duid}", patch(forward))
         .route("/devices/{duid}/{action}", get(forward).post(forward).put(forward))
         .route("/devices/{duid}/dnd/manual", axum::routing::post(forward))
@@ -85,6 +87,7 @@ async fn main() -> Result<()> {
         .route("/devices/{duid}/terminal", get(forward_websocket))
         .route("/devices/{duid}/files", get(forward_websocket))
         .route("/devices/{duid}/weather/location", put(forward))
+        .route("/devices/{duid}/player/music", get(forward).post(forward))
         .route("/devices/{duid}/schedules/{id}", any(forward))
         .route("/devices/{duid}/schedules/{id}/{action}", any(forward))
         .route("/devices/{duid}/timers/{id}", any(forward))
@@ -144,8 +147,10 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     let mut response = Response::builder()
         .status(upstream.status())
         .header(header::CACHE_CONTROL, "no-store");
-    if let Some(content_type) = upstream.headers().get(header::CONTENT_TYPE) {
-        response = response.header(header::CONTENT_TYPE, content_type);
+    for name in [header::CONTENT_TYPE, header::CONTENT_DISPOSITION] {
+        if let Some(value) = upstream.headers().get(&name) {
+            response = response.header(name, value);
+        }
     }
     for cookie in upstream.headers().get_all(header::SET_COOKIE) {
         response = response.header(header::SET_COOKIE, cookie);

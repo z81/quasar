@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[derive(Clone, Deserialize, PartialEq)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     pub source: String,
     pub devices: Vec<Device>,
     pub updated_at: Option<String>,
@@ -12,7 +12,7 @@ pub(super) struct Snapshot {
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
-pub(super) struct Device {
+pub(crate) struct Device {
     pub id: String,
     pub name: String,
     pub area: Option<String>,
@@ -20,7 +20,7 @@ pub(super) struct Device {
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
-pub(super) struct Entity {
+pub(crate) struct Entity {
     pub id: String,
     pub name: String,
     pub domain: String,
@@ -69,7 +69,7 @@ impl Entity {
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
-pub(super) struct Reading {
+pub(crate) struct Reading {
     #[serde(default)]
     pub id: String,
     pub name: String,

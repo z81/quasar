@@ -65,7 +65,7 @@ pub(super) fn TimerCard(
                         _ => "Передаём сигнал колонке.",
                     } }
                     div { button { class: "button primary", disabled: busy, onclick: move |_| mutate(state, stop_duid.clone(), data, "POST", format!("/{}/stop", api::encoded(&stop_id)), None), Icon { name: "stop", size: 15 } "Остановить звонок" } }
-                    small { "Остановка завершит все активные сигналы таймеров и будильников этой колонки." }
+                    small { "Остановка завершит все стандартные сигналы таймеров и будильников этой колонки." }
                 }
             }
             if let Some(error) = item.last_error.as_ref() {

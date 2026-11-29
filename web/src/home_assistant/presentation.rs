@@ -41,11 +41,8 @@ pub(super) fn icon(entity: &Entity) -> &'static str {
 }
 
 pub(super) fn value(entity: &Entity) -> String {
-    if entity.state == "unavailable" {
-        return "Недоступно".into();
-    }
-    if entity.state == "unknown" {
-        return "Нет данных".into();
+    if entity.unavailable() {
+        return entity.state_label(&entity.state).into();
     }
     if entity.domain == "climate" && entity.state != "off" {
         if let Some(action) = entity.readings.iter().find(|r| r.id == "hvac_action") {
@@ -81,85 +78,64 @@ pub(super) fn value(entity: &Entity) -> String {
             .unwrap_or_else(|| entity.state.clone());
         return format!("{value} {unit}");
     }
-    if entity.domain == "binary_sensor" && matches!(entity.state.as_str(), "on" | "off") {
-        let on = entity.state == "on";
-        return match entity.device_class.as_deref() {
-            Some("door" | "window" | "opening" | "garage_door") => {
-                if on {
-                    "Открыто"
-                } else {
-                    "Закрыто"
+    entity.state_label(&entity.state).into()
+}
+
+impl Entity {
+    pub(crate) fn state_label<'a>(&self, state: &'a str) -> &'a str {
+        if self.domain == "binary_sensor" && matches!(state, "on" | "off") {
+            let (off, on) = match self.device_class.as_deref() {
+                Some("door") => ("Закрыта", "Открыта"),
+                Some("window" | "opening" | "garage_door") => ("Закрыто", "Открыто"),
+                Some("motion" | "occupancy" | "presence") => ("Не обнаружено", "Обнаружено"),
+                Some("connectivity") => ("Отключено", "Подключено"),
+                Some("problem" | "safety" | "tamper" | "smoke" | "gas" | "moisture") => {
+                    ("В норме", "Тревога")
                 }
-            }
-            Some("motion" | "occupancy" | "presence") => {
-                if on {
-                    "Обнаружено"
-                } else {
-                    "Не обнаружено"
-                }
-            }
-            Some("connectivity") => {
-                if on {
-                    "Подключено"
-                } else {
-                    "Отключено"
-                }
-            }
-            Some("problem" | "safety" | "tamper" | "smoke" | "gas" | "moisture") => {
-                if on {
-                    "Тревога"
-                } else {
-                    "В норме"
-                }
-            }
-            Some("battery") => {
-                if on {
-                    "Низкий заряд"
-                } else {
-                    "В норме"
-                }
-            }
-            _ => {
-                if on {
-                    "Активно"
-                } else {
-                    "Неактивно"
-                }
-            }
+                Some("battery") => ("В норме", "Низкий заряд"),
+                _ => ("Неактивно", "Активно"),
+            };
+            return if state == "on" { on } else { off };
         }
-        .into();
+        match state {
+            "unavailable" => "Недоступно",
+            "unknown" => "Нет данных",
+            "open" if self.domain == "cover" && self.device_class.as_deref() == Some("door") => {
+                "Открыта"
+            }
+            "closed" if self.domain == "cover" && self.device_class.as_deref() == Some("door") => {
+                "Закрыта"
+            }
+            "on" => "Включено",
+            "off" => "Выключено",
+            "home" => "Дома",
+            "not_home" => "Вне дома",
+            "playing" => "Воспроизведение",
+            "paused" => "На паузе",
+            "idle" => "Ожидание",
+            "standby" => "Ожидание",
+            "open" => "Открыто",
+            "closed" => "Закрыто",
+            "opening" => "Открывается",
+            "closing" => "Закрывается",
+            "locked" => "Закрыт",
+            "unlocked" => "Открыт",
+            "heat" | "heating" => "Обогрев",
+            "cool" | "cooling" => "Охлаждение",
+            "auto" => "Авто",
+            "heat_cool" => "Обогрев / охлаждение",
+            "dry" => "Осушение",
+            "fan_only" => "Вентиляция",
+            "cleaning" => "Уборка",
+            "docked" => "На базе",
+            "returning" => "Возвращается",
+            "cloudy" => "Облачно",
+            "sunny" => "Ясно",
+            "partlycloudy" => "Переменная облачность",
+            "rainy" => "Дождь",
+            _ => state,
+        }
     }
-    let label = match entity.state.as_str() {
-        "on" => "Включено",
-        "off" => "Выключено",
-        "home" => "Дома",
-        "not_home" => "Вне дома",
-        "playing" => "Воспроизведение",
-        "paused" => "На паузе",
-        "idle" => "Ожидание",
-        "standby" => "Ожидание",
-        "open" => "Открыто",
-        "closed" => "Закрыто",
-        "opening" => "Открывается",
-        "closing" => "Закрывается",
-        "locked" => "Закрыт",
-        "unlocked" => "Открыт",
-        "heat" | "heating" => "Обогрев",
-        "cool" | "cooling" => "Охлаждение",
-        "auto" => "Авто",
-        "heat_cool" => "Обогрев / охлаждение",
-        "dry" => "Осушение",
-        "fan_only" => "Вентиляция",
-        "cleaning" => "Уборка",
-        "docked" => "На базе",
-        "returning" => "Возвращается",
-        "cloudy" => "Облачно",
-        "sunny" => "Ясно",
-        "partlycloudy" => "Переменная облачность",
-        "rainy" => "Дождь",
-        _ => &entity.state,
-    };
-    label.into()
 }
 
 pub(super) fn area(device: &Device) -> &str {

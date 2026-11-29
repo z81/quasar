@@ -266,6 +266,12 @@ pub struct Action {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct TurnTiming {
+    pub label: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Entry {
     pub id: String,
     pub created_at: String,
@@ -280,6 +286,8 @@ pub struct Entry {
     pub response: Option<String>,
     #[serde(default)]
     pub actions: Vec<Action>,
+    #[serde(default)]
+    pub timings: Vec<TurnTiming>,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
@@ -345,6 +353,7 @@ pub struct Player {
     pub muted: Option<bool>,
     pub updated_at: Option<String>,
     pub capabilities: PlayerCapabilities,
+    pub sleep_timer: Option<crate::player::sleep::Timer>,
 }
 
 #[derive(Clone, Copy, PartialEq)]

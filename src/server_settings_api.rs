@@ -61,7 +61,7 @@ async fn reveal_key(
     }
 }
 
-fn error(cause: SettingsError) -> Response {
+pub(crate) fn error(cause: SettingsError) -> Response {
     let status = match &cause {
         SettingsError::Invalid(_) => StatusCode::BAD_REQUEST,
         SettingsError::Conflict => StatusCode::CONFLICT,

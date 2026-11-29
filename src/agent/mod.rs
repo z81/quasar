@@ -121,7 +121,7 @@ pub enum Llm {
 }
 
 impl Llm {
-    async fn chat_stream(
+    pub(crate) async fn chat_stream(
         &self,
         model: &str,
         messages: &[ChatMessage],
@@ -202,6 +202,7 @@ impl Agent {
         self: &Arc<Self>,
         turn: AgentTurn,
         state_prompt: String,
+        cache_scope: &str,
         executor: &dyn FunctionExecutor,
         outputs: &mpsc::UnboundedSender<AgentOutput>,
         feedback: Option<&crate::control::CommandFeedback>,
@@ -224,13 +225,15 @@ impl Agent {
         };
 
         // only the first request of a dialog is context-free enough to reuse
+        let cache_key = format!("{cache_scope}\0{text}");
         let cached = match &self.cache {
-            Some(cache) if first_request => cache.lock().await.get(&text).cloned(),
+            Some(cache) if first_request => cache.lock().await.get(&cache_key).cloned(),
             _ => None,
         };
 
         for iteration in 0..MAX_AGENT_ITERATIONS {
             let mut answer = StreamedAnswer::default();
+            let started = std::time::Instant::now();
             let received = match cached.as_deref().filter(|_| iteration == 0) {
                 // a cached answer takes the same path as a streamed one
                 Some(cached) => {
@@ -239,6 +242,10 @@ impl Agent {
                 }
                 None => self.receive(&mut answer, executor, outputs).await,
             };
+            if let Some(feedback) = feedback {
+                let source = if cached.is_some() && iteration == 0 { "кеш" } else { &self.model };
+                feedback.timing(&format!("Ответ модели · {source}"), started.elapsed()).await;
+            }
             let response = match received {
                 // the prompt asks for an empty "text" after a has-response result; some models leave out the JSON too
                 Ok(response) if iteration > 0 && response.trim().is_empty() => {
@@ -270,6 +277,11 @@ impl Agent {
             };
             if let Some(feedback) = feedback {
                 feedback.answer(&structured.text).await;
+                for call in &structured.function_calls {
+                    if !self.functions.contains_key(&call.name) {
+                        feedback.action(&call.name, "failed", Some("У модели нет функции с таким именем")).await;
+                    }
+                }
             }
 
             let (finished, results, complete_part) = match answer.part.take() {
@@ -289,7 +301,7 @@ impl Agent {
                     (finished, results, Some(part))
                 }
             };
-            self.remember(&text, response, &structured, finished, cached.is_none()).await;
+            self.remember(&cache_key, response, &structured, finished, cached.is_none()).await;
             tracing::info!("agent {}: '{}'", if finished { "finished" } else { "answered a part" }, structured.text);
             if let Some(part) = complete_part {
                 // nobody is left to take the answer (the dialog was dropped): stop
@@ -478,7 +490,9 @@ impl Agent {
     ) {
         let mut state = self.state.lock().await;
         if let Some(cache) = &self.cache {
-            if !structured.require_more_input && structured.can_cache && state.first_request && finished && fresh {
+            if structured.can_cache && structured.function_calls.is_empty() && !structured.require_more_input
+                && state.first_request && finished && fresh
+            {
                 cache.lock().await.put(request.to_string(), response.clone());
             }
         }

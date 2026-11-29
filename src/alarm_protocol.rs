@@ -13,14 +13,22 @@ use crate::proto::google::protobuf;
 use crate::proto::n_alice::n_alice_api::t_directive::PayloadType;
 use crate::proto::n_alice::n_alice_api::{TCapabilityUpdateState, TDirective};
 use crate::proto::n_alice::n_data::t_alarm::{t_activation_day, TActivationDay, TDate, TTime};
-use crate::proto::n_alice::n_data::t_alarm_sound_settings::{t_media_settings, TMediaSettings};
+use crate::proto::n_alice::n_data::t_alarm_sound_settings::{
+    t_media_settings, TMediaSettings, TSoundLevelInfo,
+};
 use crate::proto::n_alice::n_data::{TAlarm, TAlarmSoundSettings, TDefaultSound, TTimezone};
 use crate::proto::n_alice::t_alarm_capability::{TAlarmAddDirective, TAlarmCancelDirective};
 use crate::proto::n_alice::t_capability::{ECapabilityType, EDirectiveType};
 use crate::proto::n_alice::TAlarmCapability;
 
 /// A single occurrence; recurrence and snoozing belong to the persistent scheduler.
-pub fn start(run_id: &str, title: &str, timezone: &str, at: DateTime<Utc>) -> Result<TDirective> {
+pub fn start(
+    run_id: &str,
+    title: &str,
+    timezone: &str,
+    at: DateTime<Utc>,
+    volume: Option<crate::schedules::AlarmVolume>,
+) -> Result<TDirective> {
     ensure!(!run_id.is_empty(), "Не задан идентификатор будильника");
     let timezone: Tz = timezone
         .parse()
@@ -46,8 +54,22 @@ pub fn start(run_id: &str, title: &str, timezone: &str, at: DateTime<Utc>) -> Re
             })),
         }],
         alarm_sound_settings: Some(TAlarmSoundSettings {
-            // Leave per-alarm volume unset; only select the native default sound.
-            sound_level_info: None,
+            sound_level_info: volume.map(|volume| {
+                let start = if volume.ramp_seconds == 0 {
+                    volume.target
+                } else {
+                    volume.start
+                };
+                let min = u32::from(start.div_ceil(10));
+                let max = u32::from(volume.target.div_ceil(10));
+                TSoundLevelInfo {
+                    min_sound_level: min,
+                    max_sound_level: max,
+                    min_percent_sound_level: f32::from(start),
+                    max_percent_sound_level: f32::from(volume.target),
+                    volume_step_ms: (u32::from(volume.ramp_seconds) * 1000) / (max - min).max(1),
+                }
+            }),
             media_settings: Some(TMediaSettings {
                 media: Some(t_media_settings::Media::DefaultSound(TDefaultSound {
                     sound_type: 0,

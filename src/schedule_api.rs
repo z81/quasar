@@ -19,10 +19,12 @@ use crate::time_zone::Zone;
 pub fn router() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/devices/{duid}/schedules", get(list).post(create))
+        .route("/devices/{duid}/schedules/preview", post(preview))
         .route(
             "/devices/{duid}/schedules/{id}",
             put(update).patch(set_enabled).delete(delete),
         )
+        .route("/devices/{duid}/schedules/{id}/skip", post(skip))
         .route("/devices/{duid}/schedules/{id}/stop", post(stop))
         .route("/devices/{duid}/schedules/{id}/snooze", post(snooze))
 }
@@ -65,6 +67,56 @@ async fn list(State(state): State<Arc<ApiState>>, Path(duid): Path<String>) -> R
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    music: crate::schedules::ScheduleMusic,
+    volume: Option<crate::schedules::AlarmVolume>,
+}
+
+async fn preview(
+    State(state): State<Arc<ApiState>>,
+    Path(duid): Path<String>,
+    Json(mut input): Json<Preview>,
+) -> Response {
+    if let Err(response) = require_station(&state, &duid).await {
+        return response;
+    }
+    if !state.registry.is_connected(&duid) {
+        return error(StatusCode::CONFLICT, "Колонка не подключена");
+    }
+    if let Err(cause) = crate::schedules::validate_music(&mut input.music)
+        .and_then(|()| input.volume.map_or(Ok(()), |volume| volume.validate()))
+    {
+        return schedule_error(cause);
+    }
+    // Complete the scoped stop and restoration even if the editor has closed.
+    match tokio::spawn(async move {
+        state
+            .schedules
+            .preview(
+                &state.registry,
+                &state.runtime.snapshot().remote,
+                &duid,
+                input.music,
+                input.volume,
+            )
+            .await
+    })
+    .await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(cause)) => match cause.downcast::<ScheduleError>() {
+            Ok(cause) => schedule_error(cause),
+            Err(cause) => error(StatusCode::BAD_GATEWAY, &cause.to_string()),
+        },
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Проверка будильника прервана",
+        ),
+    }
+}
+
 async fn create(
     State(state): State<Arc<ApiState>>,
     Path(duid): Path<String>,
@@ -73,7 +125,10 @@ async fn create(
     if let Err(response) = require_station(&state, &duid).await {
         return response;
     }
-    if input.kind == Kind::Alarm && state.registry.alarm_support(&duid) == Some(false) {
+    if input.kind == Kind::Alarm
+        && input.music.is_none()
+        && state.registry.alarm_support(&duid) == Some(false)
+    {
         return error(
             StatusCode::BAD_REQUEST,
             "Колонка не поддерживает нативные будильники",
@@ -93,7 +148,10 @@ async fn update(
     if let Err(response) = require_station(&state, &duid).await {
         return response;
     }
-    if input.kind == Kind::Alarm && state.registry.alarm_support(&duid) == Some(false) {
+    if input.kind == Kind::Alarm
+        && input.music.is_none()
+        && state.registry.alarm_support(&duid) == Some(false)
+    {
         return error(
             StatusCode::BAD_REQUEST,
             "Колонка не поддерживает нативные будильники",
@@ -122,9 +180,9 @@ async fn set_enabled(
     if input.enabled && state.registry.alarm_support(&duid) == Some(false) {
         match state.schedules.list(&duid).await {
             Ok(items)
-                if items
-                    .iter()
-                    .any(|item| item.id == id && item.kind == Kind::Alarm) =>
+                if items.iter().any(|item| {
+                    item.id == id && item.kind == Kind::Alarm && item.music.is_none()
+                }) =>
             {
                 return error(
                     StatusCode::BAD_REQUEST,
@@ -150,6 +208,27 @@ async fn delete(
     }
     match state.schedules.delete(&duid, &id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(cause) => schedule_error(cause),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Occurrence {
+    expected_at: String,
+}
+
+async fn skip(
+    State(state): State<Arc<ApiState>>,
+    Path((duid, id)): Path<(String, String)>,
+    Json(input): Json<Occurrence>,
+) -> Response {
+    match state
+        .schedules
+        .skip_next(&duid, &id, &input.expected_at)
+        .await
+    {
+        Ok(item) => Json(item).into_response(),
         Err(cause) => schedule_error(cause),
     }
 }

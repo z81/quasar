@@ -3,6 +3,7 @@ mod animation_timeline;
 mod api;
 mod automations;
 mod composer;
+mod controls;
 mod device_access;
 mod device_tools;
 mod display_settings;
@@ -165,6 +166,8 @@ fn App() -> Element {
         document::Stylesheet { href: asset!("/assets/ocean.css") }
         document::Stylesheet { href: asset!("/assets/ocean-sections.css") }
         document::Stylesheet { href: asset!("/assets/ocean-pages.css") }
+        document::Stylesheet { href: asset!("/assets/form-controls.css") }
+        document::Stylesheet { href: asset!("/assets/generated-music.css") }
         document::Style { "{font_faces}" }
         div { class: if state.allowed() { "app" } else { "app auth-app" }, "data-theme": (state.theme)().name(), style: "--ocean-background: url('{background}');",
             if !state.allowed() { access::LoginGate { state } } else {
@@ -172,15 +175,14 @@ fn App() -> Element {
             sidebar::Sidebar { state }
             div { class: "workspace",
                 main { class: "main", id: "main-content", tabindex: "-1",
-                    sidebar::SectionNavigation { state }
-                    if panel != Panel::Control { div { class: "page-heading",
+                    if panel != Panel::Music { sidebar::SectionNavigation { state } }
+                    if !matches!(panel, Panel::Music | Panel::Control) { div { class: "page-heading",
                         div {
                             h1 { "{panel.label()}" }
                             p { match panel {
-                                Panel::Control => "Музыка, громкость и команды выбранной колонке.",
+                                Panel::Music | Panel::Control => "",
                                 Panel::AutomationOverview => "Утро вовремя. Перерывы — по вашему расписанию.",
                                 Panel::StationOverview => "Звук, режимы и поведение вашей колонки.",
-                                Panel::Music => "Воспроизведение, поиск и ваша музыка.",
                                 Panel::Home => "Устройства, комнаты и управление умным домом.",
                                 Panel::History => "Запросы, ответы Алисы и результаты обработки.",
                                 Panel::Advanced => "Отправляйте колонке команды её собственного протокола.",

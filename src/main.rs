@@ -35,6 +35,7 @@ mod opencode;
 mod openrouter;
 mod piper;
 mod player;
+mod music_sleep;
 mod prompt;
 mod proto;
 mod quasar_router;
@@ -58,6 +59,7 @@ mod smart_home;
 mod smart_home_api;
 mod sound;
 mod time_zone;
+mod tts_library;
 mod uniproxy;
 mod updates;
 mod weather;
@@ -83,6 +85,7 @@ use crate::quasar_router::QuasarState;
 /// Single axum state for the whole main server
 #[derive(Clone)]
 pub struct AppState {
+    pub control: Arc<control::Control>,
     pub runtime: Arc<runtime::Runtime>,
     pub quasar: Arc<QuasarState>,
     pub registry: ConnectionRegistry,
@@ -124,15 +127,18 @@ async fn main() -> Result<()> {
     }
     let control = control::Control::load(storage.clone()).await?;
     let auth = auth::AuthManager::load(storage.clone()).await?;
-    let schedules = schedules::Scheduler::load(storage.clone(), Arc::new(schedule_delivery::StationDelivery {
+    let delivery = Arc::new(schedule_delivery::StationDelivery {
         registry: registry.clone(),
         control: control.clone(),
-    })).await?;
+        runtime: Default::default(),
+    });
+    let schedules = schedules::Scheduler::load(storage.clone(), delivery.clone()).await?;
 
     let speakers = speaker::SpeakerService::load(storage.clone()).await?;
     let whisper = Arc::new(whisper::WhisperService::new(storage.clone()));
     let dnd = dnd::DndService::load(storage.clone(), registry.clone()).await?;
     let runtime = runtime::Runtime::new(config, weather.clone(), schedules.clone(), speakers, whisper).await?;
+    delivery.runtime.set(Arc::downgrade(&runtime)).expect("schedule delivery initialized once");
     let settings = server_settings::ServerSettings::new(
         storage.clone(), environment, runtime.clone(), bootstrap.port, bootstrap.api_port, settings_revision,
     );
@@ -143,6 +149,7 @@ async fn main() -> Result<()> {
     let port = bootstrap.port;
     let api_port = bootstrap.api_port;
     let app_state = AppState {
+        control: control.clone(),
         runtime: runtime.clone(),
         quasar: quasar_state,
         registry: registry.clone(),
@@ -154,7 +161,7 @@ async fn main() -> Result<()> {
                 |State(state): State<AppState>, device: DeviceId, upgrade: WebSocketUpgrade| async move {
                     tracing::info!("uni.ws connection for device {}", device.0);
                     upgrade.on_upgrade(move |socket| {
-                        uniproxy::handle_socket(socket, state.runtime, device.0, state.registry)
+                        uniproxy::handle_socket(socket, state.runtime, device.0, state.registry, state.control)
                     })
                 },
             ),
@@ -165,6 +172,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
     tracing::info!("quasar (uni.ws + domains) listening on {}", listener.local_addr()?);
 
+    schedules.sleep.start(Arc::downgrade(&runtime), registry.clone());
     let api = api::router(
         Arc::new(ApiState {
             registry: registry.clone(),

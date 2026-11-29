@@ -1,0 +1,118 @@
+"""Station-scoped collection. Audio and its catalog entry are committed together."""
+
+import secrets
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from fastapi import HTTPException
+
+
+def text(value, label, limit=100):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= limit:
+        raise HTTPException(422, f"{label}: от 1 до {limit} символов")
+    return value.strip()
+
+
+@dataclass(frozen=True)
+class Clip:
+    path: Path
+    prompt: str
+    duration: int
+    id: str
+    title: str | None = None
+
+
+class Library:
+    def __init__(self, directory):
+        self.directory = directory
+        self.db = sqlite3.connect(directory / "music.sqlite3")
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS tracks(
+                id TEXT PRIMARY KEY, station TEXT NOT NULL, title TEXT NOT NULL,
+                prompt TEXT NOT NULL, duration INTEGER NOT NULL, audio BLOB NOT NULL,
+                UNIQUE(station,title)
+            );
+            CREATE TABLE IF NOT EXISTS membership(
+                station TEXT NOT NULL, playlist TEXT NOT NULL,
+                track TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                UNIQUE(station,playlist,track)
+            );
+            CREATE TABLE IF NOT EXISTS styles(
+                station TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL,
+                PRIMARY KEY(station,name)
+            );
+        """)
+
+    def snapshot(self, station):
+        tracks = [dict(r, playlists=[]) for r in self.db.execute(
+            "SELECT id,title,prompt,duration FROM tracks WHERE station=? ORDER BY rowid DESC", (station,))]
+        by_id = {track["id"]: track for track in tracks}
+        for row in self.db.execute("SELECT track,playlist FROM membership WHERE station=? ORDER BY rowid", (station,)):
+            by_id[row["track"]]["playlists"].append(row["playlist"])
+        styles = [dict(row) for row in self.db.execute(
+            "SELECT name,prompt FROM styles WHERE station=? ORDER BY name", (station,))]
+        return {"duid": station, "tracks": tracks, "styles": styles}
+
+    def save(self, station, clip, title):
+        title = text(title, "Название трека")
+        try:
+            with self.db:
+                self.db.execute("""INSERT INTO tracks(id,station,title,prompt,duration,audio)
+                    VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                    (clip.id, station, title, clip.prompt, clip.duration, clip.path.read_bytes()))
+        except sqlite3.IntegrityError as err:
+            raise HTTPException(409, "Трек с таким названием уже есть") from err
+
+    def track(self, station, key):
+        row = self.db.execute("SELECT id,title,prompt,duration FROM tracks WHERE station=? AND (id=? OR title=?) ORDER BY id=? DESC LIMIT 1",
+                              (station, key, key, key)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Трек не найден")
+        return row
+
+    def audio(self, station, track_id):
+        row = self.db.execute("SELECT audio FROM tracks WHERE station=? AND id=?", (station, track_id)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Трек не найден")
+        return row["audio"]
+
+    def change_playlist(self, station, track, playlist, remove):
+        playlist = text(playlist, "Название плейлиста")
+        track_id = self.track(station, track)["id"]
+        with self.db:
+            if remove:
+                self.db.execute("DELETE FROM membership WHERE station=? AND playlist=? AND track=?", (station, playlist, track_id))
+            else:
+                self.db.execute("INSERT OR IGNORE INTO membership VALUES(?,?,?)", (station, playlist, track_id))
+
+    def save_style(self, station, name, prompt):
+        with self.db:
+            self.db.execute("INSERT INTO styles VALUES(?,?,?) ON CONFLICT(station,name) DO UPDATE SET prompt=excluded.prompt",
+                            (station, text(name, "Название стиля"), text(prompt, "Описание", 1000)))
+
+    def forget(self, station, *, track=None, style=None):
+        with self.db:
+            if track is not None:
+                self.db.execute("DELETE FROM tracks WHERE station=? AND id=?", (station, self.track(station, track)["id"]))
+            else:
+                self.db.execute("DELETE FROM styles WHERE station=? AND name=?", (station, text(style, "Название стиля")))
+
+    def playlist(self, station, name):
+        ids = [r[0] for r in self.db.execute("SELECT track FROM membership WHERE station=? AND playlist=? ORDER BY rowid",
+                                            (station, text(name, "Плейлист")))]
+        if not ids:
+            raise HTTPException(404, "Плейлист пуст или не найден")
+        return ids
+
+    def materialize(self, station, track_id):
+        track = self.track(station, track_id)
+        path = self.directory / f"{secrets.token_hex(16)}.mp3"
+        try:
+            path.write_bytes(self.audio(station, track["id"]))
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return Clip(path, track["prompt"], track["duration"], track["id"], track["title"])

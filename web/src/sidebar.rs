@@ -72,12 +72,20 @@ pub fn Sidebar(mut state: ControlState) -> Element {
                 }
             }
             div { class: "ocean-header-actions",
-                label { class: "ocean-device-picker", title: state.device().map(|d| d.label().to_owned()).unwrap_or_else(|| "Выбор колонки".into()),
-                    span { class: "sr-only", "Выбор колонки" }
-                    select { aria_label: "Выбор колонки", value: selected,
-                        onchange: move |event| { state.player.set(None); state.selected.set(event.value()); },
-                        if devices.is_empty() { option { value: "", if (state.loading)() { "Загружаем…" } else { "Нет колонок" } } }
-                        for device in &devices { option { key: "{device.duid}", value: "{device.duid}", "{device.label()}" } }
+                div { class: "ocean-device-picker",
+                    crate::controls::Select {
+                        label: "Выбор колонки", hide_label: true, value: selected, disabled: devices.is_empty(),
+                        options: if devices.is_empty() {
+                            vec![(String::new(), if (state.loading)() { "Загружаем…" } else { "Нет колонок" }.to_owned())]
+                        } else {
+                            devices.iter().map(|device| {
+                                let label = if device.connected == Some(false) {
+                                    format!("{} · {}", device.label(), device.connection_label())
+                                } else { device.label().to_owned() };
+                                (device.duid.clone(), label)
+                            }).collect()
+                        },
+                        onchange: move |duid| { state.player.set(None); state.selected.set(duid); }
                     }
                 }
                 button { r#type: "button", class: "ocean-header-icon", aria_label: "Поиск разделов", title: "Поиск разделов", "popovertarget": "ocean-search", Icon { name: "search", size: 24 } }

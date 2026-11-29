@@ -1,14 +1,29 @@
 mod editor;
+mod music;
 pub(crate) mod time;
 
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api;
 use crate::icons::Icon;
 use crate::state::ControlState;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct ScheduleMusic {
+    source: String,
+    track_id: String,
+    title: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct AlarmVolume {
+    start: u8,
+    target: u8,
+    ramp_seconds: u16,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Schedule {
@@ -16,6 +31,8 @@ pub struct Schedule {
     kind: String,
     pub(crate) title: String,
     text: String,
+    music: Option<ScheduleMusic>,
+    volume: Option<AlarmVolume>,
     pub(crate) time: String,
     date: Option<String>,
     weekdays: Vec<u8>,
@@ -26,6 +43,7 @@ pub struct Schedule {
     pub(crate) status: String,
     last_error: Option<String>,
     active_run_id: Option<String>,
+    active_music: Option<String>,
     ringing_until: Option<String>,
     snoozed_until: Option<String>,
 }
@@ -174,6 +192,10 @@ fn mutate(
                         "Удалено"
                     } else if suffix.ends_with("/stop") {
                         "Остановка запрошена"
+                    } else if suffix.ends_with("/wake") {
+                        "Остановка звонка запрошена"
+                    } else if suffix.ends_with("/skip") {
+                        "Ближайший звонок пропущен"
                     } else if suffix.ends_with("/snooze") {
                         "Отложено на 10 минут"
                     } else {
@@ -297,6 +319,10 @@ fn ScheduleCard(state: ControlState, duid: String, mut data: PanelData, item: Sc
     let delete_id = item.id.clone();
     let stop_duid = duid.clone();
     let stop_id = item.id.clone();
+    let skip_duid = duid.clone();
+    let wake_duid = duid.clone();
+    let skip_id = item.id.clone();
+    let wake_id = item.id.clone();
     let snooze_duid = duid;
     let snooze_id = item.id.clone();
     let next_label = item
@@ -330,6 +356,9 @@ fn ScheduleCard(state: ControlState, duid: String, mut data: PanelData, item: Sc
             div { class: "schedule-time-row", strong { class: "schedule-time", "{item.time}" } span { "{item.repetition()}" } }
             h3 { "{item.title}" }
             if !item.alarm() { p { class: "schedule-message", "{item.text}" } }
+            if let Some(music) = &item.music {
+                p { class: "schedule-next", if music.source == "spotify" { "Spotify" } else { "Нейромузыка" } " · {music.title}" }
+            }
             div { class: "schedule-meta",
                 span { Icon { name: "globe", size: 13 } "{item.timezone}" }
                 span { class: match item.status.as_str() { "ringing" | "snoozed" => "schedule-status highlighted", "failed" | "missed" => "schedule-status failure", _ => "schedule-status" }, "{item.status_label()}" }
@@ -341,18 +370,33 @@ fn ScheduleCard(state: ControlState, duid: String, mut data: PanelData, item: Sc
             }
             if active {
                 div { class: "schedule-ringing",
-                    p { if item.status == "ringing" { "Колонка сообщила, что будильник звонит." } else { "Сигнал отправлен. Ждём подтверждение колонки." } }
+                    p {
+                        if item.active_music.is_some() {
+                            if item.status == "sent" { "На колонку отправлен музыкальный будильник." } else { "Запускаем музыку на колонке." }
+                        } else if item.status == "ringing" { "Колонка сообщила, что будильник звонит." }
+                        else { "Сигнал отправлен. Ждём подтверждение колонки." }
+                    }
                     if let Some(until) = until_label { small { "Автоостановка: {until}" } }
                     div {
-                        button { class: "button primary", disabled: busy, onclick: move |_| mutate(state,stop_duid.clone(),data,"POST",format!("/{}/stop",api::encoded(&stop_id)),None,false), Icon { name: "stop", size: 15 } "Остановить звонок" }
+                        if let Some(run_id) = item.active_run_id.clone() {
+                            button { class: "button primary", disabled: busy, onclick: move |_| mutate(state,wake_duid.clone(),data,"POST",format!("/{}/wake",api::encoded(&wake_id)),Some(serde_json::json!({"run_id":run_id})),false), "Встать" }
+                        }
+                        button { class: "button secondary", disabled: busy, onclick: move |_| mutate(state,stop_duid.clone(),data,"POST",format!("/{}/stop",api::encoded(&stop_id)),None,false), Icon { name: "stop", size: 15 } "Остановить звонок" }
                         button { class: "button secondary", disabled: busy, onclick: move |_| mutate(state,snooze_duid.clone(),data,"POST",format!("/{}/snooze",api::encoded(&snooze_id)),None,false), Icon { name: "history", size: 15 } "Ещё 10 минут" }
                     }
-                    small { "Остановка завершит звонок всех активных будильников этой колонки. «Ещё 10 минут» перенесёт только этот будильник и также остановит остальные." }
+                    if item.active_music.is_none() {
+                        small { "Стандартные будильники и таймеры используют общий звуковой канал. «Ещё 10 минут» перенесёт выбранный будильник." }
+                    }
                 }
             }
             if let Some(error) = item.last_error.as_ref() { p { class: "schedule-error", role: "status", Icon { name: "alert", size: 14 } "{error}" } }
             div { class: "schedule-item-actions",
                 button { class: "text-button", disabled: busy || active, onclick: move |_| { data.editing.set(Some(edit_item.clone())); let revision=*data.editor_revision.peek()+1; data.editor_revision.set(revision); data.feedback.set(None); }, Icon { name: "edit", size: 14 } "Изменить" }
+                if item.alarm() && item.enabled && !active && !item.weekdays.is_empty() && item.snoozed_until.is_none() {
+                    if let Some(at) = item.next_run_at.clone() {
+                        button { class: "text-button", disabled: busy, onclick: move |_| mutate(state,skip_duid.clone(),data,"POST",format!("/{}/skip",api::encoded(&skip_id)),Some(serde_json::json!({"expected_at":at})),false), "Пропустить ближайший" }
+                    }
+                }
                 if confirm_delete() {
                     span { class: "schedule-delete-confirm", "Удалить?"
                         button { class: "text-button danger", disabled: busy || active, onclick: move |_| { let reset=data.editing.peek().as_ref().is_some_and(|editing| editing.id==delete_id); mutate(state,delete_duid.clone(),data,"DELETE",format!("/{}",api::encoded(&delete_id)),None,reset); confirm_delete.set(false); }, "Да" }

@@ -1,3 +1,6 @@
+#[path = "tts_library.rs"]
+mod tts_library;
+
 use dioxus::prelude::*;
 use serde_json::{json, Value};
 
@@ -14,10 +17,13 @@ pub fn Settings(state: ControlState, #[props(default)] station: bool) -> Element
         div { class: "settings-tabs", role: "tablist", aria_label: "Область настроек",
             button { class: if tab() == "server" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "server", onclick: move |_| tab.set("server"), Icon { name: "settings", size: 16 } "Сервер" }
             button { class: if tab() == "station" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "station", onclick: move |_| tab.set("station"), Icon { name: "speaker", size: 16 } "Колонка" }
-            button { class: if tab() == "voices" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "voices", onclick: move |_| tab.set("voices"), Icon { name: "home", size: 16 } "Голоса" }
+            button { class: if tab() == "voices" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "voices", onclick: move |_| tab.set("voices"), Icon { name: "home", size: 16 } "Домочадцы" }
+            button { class: if tab() == "tts" { "settings-tab active" } else { "settings-tab" }, role: "tab", aria_selected: tab() == "tts", onclick: move |_| tab.set("tts"), Icon { name: "volume-up", size: 16 } "Голоса озвучки" }
         }
         if tab() == "server" {
             crate::server_settings::ServerSettings { state }
+        } else if tab() == "tts" {
+            tts_library::VoiceLibrary { state }
         } else if tab() == "voices" {
             crate::speaker_profiles::SpeakerProfiles { state }
         } else if device.is_none() {
@@ -40,6 +46,7 @@ pub fn Settings(state: ControlState, #[props(default)] station: bool) -> Element
                         crate::weather::WeatherSettings { state, duid: device.duid.clone() }
                     }
                     div { class: "station-category-content", hidden: category() != "sound",
+                        MusicSourceSettings { state, duid: device.duid.clone() }
                         crate::sound_settings::SoundSettings { state, duid: device.duid.clone() }
                     }
                     div { class: "station-category-content", hidden: category() != "display",
@@ -47,6 +54,65 @@ pub fn Settings(state: ControlState, #[props(default)] station: bool) -> Element
                         crate::display_studio::DisplayStudio { state, duid: device.duid.clone() }
                     }
                     crate::station_preferences::StationPreferences { state, duid: device.duid, section: category().to_owned() }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct MusicPreference {
+    source: String,
+}
+
+#[component]
+fn MusicSourceSettings(state: ControlState, duid: String) -> Element {
+    let url = format!("/devices/{}/music-source", api::encoded(&duid));
+    let load_url = url.clone();
+    let mut preference = use_resource(move || {
+        let url = load_url.clone();
+        async move { api::get::<MusicPreference>(state, &url).await }
+    });
+    let mut busy = use_signal(|| false);
+    let mut feedback = use_signal(|| None::<Result<(), String>>);
+    rsx! {
+        section { class: "card settings-card",
+            h2 { "Музыка по голосовой просьбе" }
+            p { class: "settings-intro", "Этот выбор действует для просьб вроде «включи джаз». Можно назвать источник прямо в запросе." }
+            match preference() {
+                None => rsx! { p { class: "form-help", role: "status", "Загружаем настройку…" } },
+                Some(Err(message)) => rsx! {
+                    p { class: "form-feedback failure", role: "alert", "{message}" }
+                    button { class: "qc-button", r#type: "button", onclick: move |_| preference.restart(), "Повторить" }
+                },
+                Some(Ok(current)) => rsx! {
+                    crate::controls::Select {
+                        label: "Источник по умолчанию", value: current.source, disabled: busy(),
+                        options: [("spotify", "Spotify"), ("generated", "Нейромузыка"), ("ask", "Спрашивать")]
+                            .into_iter().map(|(id, name)| (id.to_owned(), name.to_owned())).collect(),
+                        onchange: move |source: String| {
+                            let url = url.clone();
+                            feedback.set(None);
+                            busy.set(true);
+                            spawn(async move {
+                                let result = api::mutate(state, "PUT", &url, Some(&json!({"source":source}))).await;
+                                match result {
+                                    Ok(_) => {
+                                        preference.set(Some(Ok(MusicPreference { source })));
+                                        feedback.set(Some(Ok(())));
+                                    }
+                                    Err(error) => feedback.set(Some(Err(error))),
+                                }
+                                busy.set(false);
+                            });
+                        },
+                    }
+                },
+            }
+            if let Some(result) = feedback() {
+                match result {
+                    Ok(()) => rsx! { p { class: "form-feedback success", role: "status", "Источник сохранён" } },
+                    Err(error) => rsx! { p { class: "form-feedback failure", role: "alert", "{error}" } },
                 }
             }
         }

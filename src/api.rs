@@ -63,10 +63,12 @@ pub fn router(state: Arc<ApiState>, auth: Arc<crate::auth::AuthManager>) -> Rout
         .merge(crate::whisper_api::router(auth.clone()))
         .merge(crate::dnd_api::router(auth.clone()))
         .merge(crate::server_settings_api::router(auth.clone()))
+        .merge(crate::tts_library::router(auth.clone()))
         .route(
             "/devices/{duid}/player",
             get(player_status).post(player_action),
         )
+        .route("/devices/{duid}/sleep-timer", post(crate::music_sleep::action))
         .route("/devices/{duid}/player/cover/{key}", get(player_cover))
         .route("/devices/{duid}/player/music", get(crate::player::music).post(crate::player::music_action).layer(axum::Extension(auth.clone())))
         .route(
@@ -366,7 +368,9 @@ async fn player_status(
     State(state): State<Arc<ApiState>>,
     Path(duid): Path<String>,
 ) -> Json<crate::player::PlayerStatus> {
-    Json(crate::player::status(&state.registry, &state.runtime.snapshot().remote, &duid).await)
+    let mut player = crate::player::status(&state.registry, &state.runtime.snapshot().remote, &duid).await;
+    player.sleep_timer = state.schedules.sleep.status(&duid).await;
+    Json(player)
 }
 
 async fn player_cover(
@@ -406,6 +410,12 @@ async fn player_action(
         Err(response) => return response,
     };
     feedback.running().await;
+    if body["action"] == "set_volume" && body["volume"].as_u64().is_some_and(|v| v <= 100) {
+        if let Err(error) = state.schedules.sleep.yield_volume(&duid).await {
+            feedback.failed("Не удалось изменить громкость таймера сна").await;
+            return internal_error("player", &error);
+        }
+    }
     match crate::player::action(&state.registry, &state.runtime.snapshot().remote, &duid, &body).await {
         Ok(receipt) => {
             feedback.delivered(receipt.delivered).await;

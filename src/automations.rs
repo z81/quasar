@@ -1,5 +1,6 @@
 //! Owner-managed server scenarios and a separate, explicitly installed station alarm runtime.
 mod engine;
+mod events;
 mod model;
 mod offline;
 
@@ -25,7 +26,9 @@ struct AutomationState {
     api: Arc<ApiState>,
     auth: Arc<AuthManager>,
     edits: Mutex<()>,
+    changed: tokio::sync::Notify,
     histories: Mutex<()>,
+    event_connections: Mutex<HashMap<String, Arc<AtomicBool>>>,
     running: Mutex<HashMap<String, (String, Arc<AtomicBool>)>>,
     devices: Mutex<()>,
 }
@@ -35,7 +38,9 @@ pub(crate) fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
         api,
         auth,
         edits: Mutex::new(()),
+        changed: tokio::sync::Notify::new(),
         histories: Mutex::new(()),
+        event_connections: Mutex::default(),
         running: Mutex::new(HashMap::new()),
         devices: Mutex::new(()),
     });
@@ -43,6 +48,7 @@ pub(crate) fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
     Router::new()
         .route("/devices/{duid}/automations", get(read).put(save))
         .route("/devices/{duid}/automations/run", post(run))
+        .route("/devices/{duid}/schedules/{id}/wake", post(wake))
         .route("/devices/{duid}/automations/stop", post(stop))
         .route(
             "/devices/{duid}/automations/offline",
@@ -133,8 +139,26 @@ async fn read(
         return r;
     }
     match (state.document(&duid).await, state.history(&duid).await) {
-        (Ok(document), Ok(history)) => Json(json!({"document": document, "history": history, "persistent": state.api.storage.is_persistent(), "running": state.running.lock().await.contains_key(&duid)})).into_response(),
-        _ => operations::error(StatusCode::SERVICE_UNAVAILABLE, "Не удалось прочитать сценарии"),
+        (Ok(document), Ok(history)) => {
+            let connections = state.event_connections.lock().await;
+            let event_sources: HashMap<_, _> = document
+                .scenarios
+                .iter()
+                .filter(|s| s.enabled && s.trigger == model::Trigger::HomeAssistant)
+                .filter_map(|s| s.event.as_ref())
+                .map(|e| {
+                    let online = connections.get(&e.source).is_some_and(|connected| {
+                        connected.load(std::sync::atomic::Ordering::Relaxed)
+                    });
+                    (&e.source, online)
+                })
+                .collect();
+            Json(json!({"document": document, "history": history, "event_sources":event_sources, "persistent": state.api.storage.is_persistent(), "running": state.running.lock().await.contains_key(&duid)})).into_response()
+        }
+        _ => operations::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Не удалось прочитать сценарии",
+        ),
     }
 }
 
@@ -168,9 +192,20 @@ async fn save(
         );
     }
     document.revision = current.revision.saturating_add(1);
-    match state.api.storage.set_control_value(&format!("automations:v1:{duid}"), &json!(document)).await {
-        Ok(()) => Json(json!({"document":document, "message":"Сохранено. Локальные будильники нужно отдельно передать на колонку."})).into_response(),
-        Err(_) => operations::error(StatusCode::SERVICE_UNAVAILABLE, "Не удалось сохранить настройки"),
+    match state
+        .api
+        .storage
+        .set_control_value(&format!("automations:v1:{duid}"), &json!(document))
+        .await
+    {
+        Ok(()) => {
+            state.changed.notify_one();
+            Json(json!({"document":document, "message":"Сохранено. Локальные будильники нужно отдельно передать на колонку."})).into_response()
+        }
+        Err(_) => operations::error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Не удалось сохранить настройки",
+        ),
     }
 }
 
@@ -178,6 +213,34 @@ async fn save(
 #[serde(deny_unknown_fields)]
 struct Start {
     scenario_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wake {
+    run_id: String,
+}
+
+async fn wake(
+    State(state): State<Arc<AutomationState>>,
+    Path((duid, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(input): Json<Wake>,
+) -> Response {
+    if let Err(response) = state.authorize(&duid, &headers, true).await {
+        return response;
+    }
+    let document = match state.document(&duid).await {
+        Ok(document) => document,
+        Err(error) => return operations::error(StatusCode::SERVICE_UNAVAILABLE, error),
+    };
+    match state.api.schedules.wake(&duid, &id, &input.run_id).await {
+        Ok(item) => {
+            tokio::spawn(engine::wake(state, duid, input.run_id, document));
+            Json(item).into_response()
+        }
+        Err(cause) => crate::schedule_api::schedule_error(cause),
+    }
 }
 
 async fn run(

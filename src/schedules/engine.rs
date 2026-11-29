@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::model::{Claim, Cleanup, Document, Entry};
 use super::time::{next, parse_stamp, stamp};
-use super::{retire_station, Kind, Result, Schedule, Scheduler, PENDING_STOP};
+use super::{retire, AlarmChannel, Kind, Result, Schedule, ScheduleError, Scheduler, PENDING_STOP};
 
 const LATE_WINDOW: i64 = 5 * 60;
 const ACTIVE_WINDOW: i64 = 5 * 60;
@@ -30,7 +30,9 @@ impl Scheduler {
         let stopped = join_all(cleanup.into_iter().map(|cleanup| async move {
             let stop = async {
                 if cleanup.stop_channel {
-                    self.delivery.stop(&cleanup.duid, &cleanup.run_id).await
+                    self.delivery
+                        .stop(&cleanup.duid, &cleanup.run_id, cleanup.music)
+                        .await
                 } else {
                     self.delivery.cancel(&cleanup.duid, &cleanup.run_id).await
                 }
@@ -118,15 +120,21 @@ impl Scheduler {
             };
             if success {
                 doc.cleanup.remove(index);
-                if !doc.cleanup.iter().any(|entry| entry.duid == completed.duid) {
-                    for entry in doc
-                        .entries
-                        .iter_mut()
-                        .filter(|entry| entry.schedule.duid == completed.duid)
-                    {
-                        if entry.schedule.last_error.as_deref() == Some(PENDING_STOP) {
-                            entry.schedule.last_error = None;
-                        }
+                for entry in doc.entries.iter_mut().filter(|entry| {
+                    entry.schedule.duid == completed.duid
+                        && entry.schedule.last_error.as_deref() == Some(PENDING_STOP)
+                }) {
+                    // Older cleanup records lack a schedule ID and can refer to any
+                    // alarm on the station. New provider stops are occurrence-scoped.
+                    let still_pending = doc.cleanup.iter().any(|other| {
+                        other.duid == completed.duid
+                            && other
+                                .schedule_id
+                                .as_ref()
+                                .is_none_or(|id| id == &entry.schedule.id)
+                    });
+                    if !still_pending {
+                        entry.schedule.last_error = None;
                     }
                 }
             } else {
@@ -136,12 +144,16 @@ impl Scheduler {
             }
             Ok(())
         })
-        .await
+        .await?;
+        if success {
+            self.cleanup_finished.send_replace(());
+        }
+        Ok(())
     }
 
     async fn claim_due(&self, now: DateTime<Utc>) -> Result<Vec<PendingDelivery>> {
         self.change(|doc| {
-            let mut blocked: HashSet<_> = doc.cleanup.iter().map(|entry| entry.duid.clone()).collect();
+            let mut blocked: HashSet<_> = doc.cleanup.iter().filter(|entry| entry.music.is_none()).map(|entry| entry.duid.clone()).collect();
             blocked.extend(doc.entries.iter().filter(|entry| entry.claim.is_some()).map(|entry| entry.schedule.duid.clone()));
             let mut pending = Vec::new();
             for entry in &mut doc.entries {
@@ -172,38 +184,48 @@ impl Scheduler {
                 entry.schedule.updated_at = stamp(now);
                 if entry.schedule.kind.rings() {
                     entry.schedule.active_run_id = Some(token.clone());
+                    entry.schedule.active_music = entry.schedule.music.as_ref().map(|music| music.source);
                     entry.schedule.ringing_until = Some(stamp(now + Duration::seconds(ACTIVE_WINDOW)));
                 }
                 blocked.insert(entry.schedule.duid.clone());
                 pending.push(PendingDelivery { schedule: entry.schedule.clone(), token });
             }
-            if pending.iter().any(|delivery| delivery.schedule.kind.rings()) {
-                // Auto-stop applies to the shared alarm channel. Show its actual
-                // deadline on every overlapping occurrence, including older ones.
-                let mut deadlines = HashMap::<String, String>::new();
-                for entry in doc.entries.iter().filter(|entry| entry.schedule.active_run_id.is_some()) {
-                    if let Some(until) = &entry.schedule.ringing_until {
-                        deadlines.entry(entry.schedule.duid.clone())
-                            .and_modify(|latest| { if until > latest { *latest = until.clone(); } })
-                            .or_insert_with(|| until.clone());
-                    }
-                }
-                for entry in doc.entries.iter_mut().filter(|entry| entry.schedule.active_run_id.is_some()) {
-                    if let Some(until) = deadlines.get(&entry.schedule.duid) {
-                        if entry.schedule.ringing_until.as_ref() != Some(until) {
-                            entry.schedule.ringing_until = Some(until.clone());
-                            entry.schedule.updated_at = stamp(now);
-                        }
-                    }
-                }
-                for delivery in &mut pending {
-                    if delivery.schedule.kind.rings() {
-                        delivery.schedule.ringing_until = deadlines.get(&delivery.schedule.duid).cloned();
-                    }
+            for delivery in &mut pending {
+                if delivery.schedule.kind.rings() && delivery.schedule.active_music.is_none() {
+                    delivery.schedule.ringing_until = share_native_deadline(doc, &delivery.schedule.duid, now);
                 }
             }
             Ok(pending)
         }).await
+    }
+
+    /// Persist the channel change before sending the fallback. If the worker
+    /// restarts mid-delivery, cleanup will still address the right occurrence.
+    pub async fn use_alarm_fallback(&self, duid: &str, run_id: &str, native: bool) -> Result<()> {
+        self.change(|doc| {
+            let entry = doc
+                .entries
+                .iter_mut()
+                .find(|entry| {
+                    entry.schedule.duid == duid
+                        && entry.schedule.active_run_id.as_deref() == Some(run_id)
+                        && entry
+                            .claim
+                            .as_ref()
+                            .is_some_and(|claim| claim.token == run_id)
+                })
+                .ok_or_else(|| ScheduleError::Conflict("Запуск будильника уже завершён".into()))?;
+            entry.schedule.active_music = None;
+            entry.schedule.updated_at = stamp(Utc::now());
+            if native {
+                share_native_deadline(doc, duid, Utc::now());
+            } else {
+                entry.schedule.active_run_id = None;
+                entry.schedule.ringing_until = None;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn finish_delivery(&self, pending: &PendingDelivery, success: bool) -> Result<()> {
@@ -223,13 +245,38 @@ impl Scheduler {
             } else {
                 entry.schedule.status = "failed".into();
                 entry.schedule.last_error = Some("Не удалось подтвердить отправку. Автоматического повтора нет, чтобы не озвучить событие дважды".into());
-                if entry.schedule.kind.rings() {
-                    retire_station(doc, &pending.schedule.duid, "failed", Utc::now());
+                if entry.schedule.active_run_id.is_some() {
+                    let channel = AlarmChannel::of(&entry.schedule);
+                    retire(doc, &pending.schedule.duid, channel, "failed", Utc::now());
                 }
             }
             Ok(())
         }).await
     }
+}
+
+fn share_native_deadline(doc: &mut Document, duid: &str, now: DateTime<Utc>) -> Option<String> {
+    let native = |item: &Schedule| {
+        item.duid == duid && item.active_run_id.is_some() && item.active_music.is_none()
+    };
+    let until = doc
+        .entries
+        .iter()
+        .filter(|entry| native(&entry.schedule))
+        .filter_map(|entry| entry.schedule.ringing_until.as_ref())
+        .max()
+        .cloned()?;
+    for entry in doc
+        .entries
+        .iter_mut()
+        .filter(|entry| native(&entry.schedule))
+    {
+        if entry.schedule.ringing_until.as_ref() != Some(&until) {
+            entry.schedule.ringing_until = Some(until.clone());
+            entry.schedule.updated_at = stamp(now);
+        }
+    }
+    Some(until)
 }
 
 fn consume(entry: &mut Entry, now: DateTime<Utc>) -> Result<()> {
@@ -264,7 +311,7 @@ fn consume(entry: &mut Entry, now: DateTime<Utc>) -> Result<()> {
 }
 
 fn recover(doc: &mut Document, now: DateTime<Utc>) -> Result<()> {
-    let mut uncertain_stations = HashSet::new();
+    let mut uncertain = HashSet::new();
     for entry in &mut doc.entries {
         if entry
             .claim
@@ -278,14 +325,17 @@ fn recover(doc: &mut Document, now: DateTime<Utc>) -> Result<()> {
             entry.schedule.last_error = Some("Обработка прервалась; результат отправки неизвестен. Событие не запускается повторно".into());
             entry.schedule.updated_at = stamp(now);
             if entry.schedule.active_run_id.is_some() {
-                uncertain_stations.insert(entry.schedule.duid.clone());
+                uncertain.insert((
+                    entry.schedule.duid.clone(),
+                    AlarmChannel::of(&entry.schedule),
+                ));
             }
         }
     }
-    for duid in uncertain_stations {
-        retire_station(doc, &duid, "failed", now);
+    for (duid, channel) in uncertain {
+        retire(doc, &duid, channel, "failed", now);
     }
-    let mut active_until = HashMap::<String, DateTime<Utc>>::new();
+    let mut active_until = HashMap::new();
     for entry in doc
         .entries
         .iter()
@@ -299,14 +349,17 @@ fn recover(doc: &mut Document, now: DateTime<Utc>) -> Result<()> {
             .transpose()?
         {
             active_until
-                .entry(entry.schedule.duid.clone())
-                .and_modify(|latest| *latest = (*latest).max(until))
+                .entry((
+                    entry.schedule.duid.clone(),
+                    AlarmChannel::of(&entry.schedule),
+                ))
+                .and_modify(|latest: &mut DateTime<Utc>| *latest = (*latest).max(until))
                 .or_insert(until);
         }
     }
-    for (duid, until) in active_until {
+    for ((duid, channel), until) in active_until {
         if until <= now {
-            retire_station(doc, &duid, "expired", now);
+            retire(doc, &duid, channel, "expired", now);
         }
     }
     for cleanup in &mut doc.cleanup {

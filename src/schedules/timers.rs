@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::model::{Document, Entry};
 use super::time::{parse_stamp, stamp_millis};
 use super::{
-    editable, ensure_capacity, ensure_no_claims, find_mut, retire_station, CreateTimer, Kind,
+    editable, ensure_capacity, ensure_no_claims, find_mut, retire, AlarmChannel, CreateTimer, Kind,
     Result, Schedule, ScheduleError, Scheduler,
 };
 
@@ -47,6 +47,8 @@ impl Scheduler {
                 kind: Kind::Timer,
                 title: input.title.clone(),
                 text: String::new(),
+                music: None,
+                volume: None,
                 time: String::new(),
                 date: None,
                 weekdays: Vec::new(),
@@ -57,6 +59,7 @@ impl Scheduler {
                 status: "scheduled".into(),
                 last_error: None,
                 active_run_id: None,
+                active_music: None,
                 ringing_until: None,
                 snoozed_until: None,
                 duration_seconds: Some(input.duration_seconds),
@@ -144,7 +147,7 @@ impl Scheduler {
             if ringing {
                 // A timer uses the same native signal channel as alarms.
                 ensure_no_claims(doc, duid)?;
-                retire_station(doc, duid, "stopped", now);
+                retire(doc, duid, AlarmChannel::Native, "stopped", now);
             }
             let target = timer_mut(doc, duid, id)?;
             target.regular_next_at = None;

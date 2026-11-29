@@ -1,0 +1,64 @@
+.gm-library { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; color: var(--text); }
+.gm-library-head, .gm-library-tools, .gm-track-menu-head, .gm-track-membership, .gm-track-add {
+    display: flex; align-items: center; gap: 8px;
+}
+.gm-library-head { flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+.gm-library-head h3 { margin: 0; font-size: 16px; }
+.gm-library-tools { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.gm-library-playlist { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; }
+.gm-library .gm-library-empty { margin: 12px 0 0; color: var(--secondary); }
+.gm-library-list { display: grid; margin: 12px 0 0; padding: 0; list-style: none; }
+.gm-library-track {
+    display: grid; grid-template-columns: 44px minmax(0, 1fr) auto 44px;
+    align-items: center; gap: 8px; min-height: 48px;
+}
+.gm-library-track + .gm-library-track { border-top: 1px solid var(--line); }
+.gm-library-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
+.gm-library-time { color: var(--secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.gm-library-icon, .gm-track-action {
+    display: inline-flex; align-items: center; min-height: 44px; padding: 0;
+    border: 0; border-radius: 12px; background: transparent; color: var(--secondary);
+    font: inherit; cursor: pointer;
+}
+.gm-library-icon { width: 44px; height: 44px; flex: 0 0 44px; justify-content: center; }
+.gm-library-play { color: var(--accent-text); }
+.gm-library-play svg { fill: currentColor; }
+.gm-track-menu {
+    box-sizing: border-box; position: fixed; inset: 0; margin: auto; width: min(300px, calc(100vw - 32px));
+    max-height: calc(100dvh - 32px); overflow: auto; overscroll-behavior: contain; padding: 8px;
+    border: 1px solid var(--line); border-radius: 16px; background: var(--surface); color: var(--text);
+    box-shadow: var(--glass-shadow);
+}
+@supports (position-area: block-end) {
+    .gm-track-menu { inset: auto; position-area: bottom span-left; position-try-fallbacks: flip-block; margin: 0; justify-self: end; }
+}
+.gm-track-menu-head { justify-content: space-between; padding-left: 12px; border-bottom: 1px solid var(--line); }
+.gm-track-menu-head strong, .gm-track-membership span { min-width: 0; overflow-wrap: anywhere; }
+.gm-track-action {
+    box-sizing: border-box; width: 100%; justify-content: flex-start; gap: 12px;
+    padding: 0 12px; color: var(--text); text-decoration: none; text-align: left;
+}
+.gm-track-delete { color: var(--error); }
+.gm-track-confirm { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
+.gm-track-confirm p { width: 100%; margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.gm-track-confirm .qc-button { min-height: 44px; }
+.gm-track-confirm .gm-track-confirm-delete { background: var(--error-soft); color: var(--error); }
+.gm-track-disclosure { display: inline-flex; margin-left: auto; }
+.gm-track-playlists[aria-expanded="true"] .gm-track-disclosure { transform: rotate(90deg); }
+.gm-track-membership, .gm-track-add { justify-content: space-between; padding-left: 12px; gap: 8px; }
+.gm-track-membership[aria-pressed="true"] { color: var(--accent-text); }
+.gm-track-add { margin: 8px 0; }
+.gm-track-add input { flex: 1; width: 0; min-width: 0; min-height: 44px; }
+.gm-track-add input::placeholder { color: var(--muted); opacity: 1; }
+.gm-library button:disabled { cursor: default; opacity: .48; }
+.gm-library :is(button, select, summary, a, input):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+@media (hover: hover) {
+    .gm-library-icon:hover:not(:disabled), .gm-track-action:hover:not(:disabled), .gm-library-playlist:hover:not(:disabled) {
+        background: var(--surface-hover);
+    }
+}
+@media (max-width: 600px) {
+    .gm-track-add input { font-size: 16px; }
+    .gm-track-menu { inset: auto 0 max(16px, env(safe-area-inset-bottom)); margin: 0 auto; position-area: none; width: calc(100vw - 32px); }
+    .gm-track-menu::backdrop { background: color-mix(in srgb, var(--text) 14%, transparent); }
+}

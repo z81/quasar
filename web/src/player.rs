@@ -8,29 +8,88 @@ use crate::{
     state::ControlState,
 };
 
-mod music;
+pub(crate) mod music;
+pub(crate) mod sleep;
 mod generated;
+pub(crate) use generated::library as generated_library;
 
 #[component]
 pub fn PlayerCard(state: ControlState) -> Element {
-    rsx! { PlayerControls { key: "{state.selected}", state, expanded: false } }
+    rsx! { for duid in [(state.selected)()] { DashboardPlayer { key: "{duid}", state } } }
 }
 
 #[component]
-pub fn MusicPage(state: ControlState) -> Element {
+fn DashboardPlayer(state: ControlState) -> Element {
+    let external = use_signal(|| None::<music::ExternalPlayback>);
+    let status = use_signal(|| None::<generated::Status>);
+    let mut opened_once = use_signal(|| false);
+    let duid = (state.selected)();
     rsx! {
-        div {
-            PlayerControls { key: "{state.selected}", state, expanded: true }
-        }
-        div {
-            generated::GeneratedMusic { key: "{state.selected}", state }
+        PlayerControls { state, expanded: false, external }
+        if !duid.is_empty() { sleep::SleepTimer { state } }
+        details { class: "gm-dashboard", ontoggle: move |_| opened_once.set(true),
+            summary { class: "qc-button",
+                Icon { name: "music", size: 18 }
+                "Создать трек или радио"
+                Icon { name: "chevron", size: 16 }
+            }
+            if opened_once() {
+                if duid.is_empty() {
+                    p { class: "gm-notice", "Выберите колонку для воспроизведения." }
+                } else {
+                    generated::GeneratedForStation { state, duid, status, dashboard: true }
+                }
+            }
         }
     }
 }
 
 #[component]
-fn PlayerControls(state: ControlState, expanded: bool) -> Element {
+pub fn MusicPage(state: ControlState) -> Element {
+    rsx! { for duid in [(state.selected)()] { StationMusic { key: "{duid}", state } } }
+}
+
+#[component]
+fn StationMusic(mut state: ControlState) -> Element {
     let external = use_signal(|| None::<music::ExternalPlayback>);
+    let status = use_signal(|| None::<generated::Status>);
+    let mut choice = use_signal(|| None::<bool>);
+    let duid = (state.selected)();
+    let playing_elsewhere = external.read().is_some() || state.player.read().as_ref()
+        .is_some_and(|p| p.state == "playing" && p.source.as_deref() != Some("Stable Audio"));
+    let auto_generated = status.read().as_ref().is_some_and(|s| s.active() || (s.ready && !playing_elsewhere));
+    let show_generated = choice().unwrap_or(auto_generated);
+    rsx! {
+        div { class: "page-heading gm-page-heading",
+            h1 { "Музыка" }
+            button { class: "qc-button qc-quiet", r#type: "button", onclick: move |_| state.panel.set(crate::state::Panel::Favorites),
+                Icon { name: "star", size: 17 } "Избранное"
+            }
+        }
+        if !duid.is_empty() {
+            div { class: "music-view-switch", role: "group", aria_label: "Раздел музыки",
+                button { r#type: "button", aria_pressed: !show_generated, onclick: move |_| choice.set(Some(false)),
+                    Icon { name: "speaker", size: 17 } "Плеер"
+                }
+                button { r#type: "button", aria_pressed: show_generated, onclick: move |_| choice.set(Some(true)),
+                    Icon { name: "music", size: 17 } "Своя музыка"
+                }
+            }
+        }
+        div { hidden: show_generated, onfocusin: move |_| choice.set(Some(false)),
+            PlayerControls { state, expanded: true, external }
+        }
+        if !duid.is_empty() {
+            sleep::SleepTimer { state }
+            div { hidden: !show_generated, onfocusin: move |_| choice.set(Some(true)),
+                generated::GeneratedForStation { state, duid, status }
+            }
+        }
+    }
+}
+
+#[component]
+fn PlayerControls(state: ControlState, expanded: bool, external: Signal<Option<music::ExternalPlayback>>) -> Element {
     let other = external();
     let player = (state.player)();
     let title = other

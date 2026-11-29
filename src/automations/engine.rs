@@ -1,4 +1,5 @@
 use super::{
+    events::{Listeners, Route},
     model::{Action, Condition, Document, Run, Trigger},
     AutomationState,
 };
@@ -19,13 +20,18 @@ pub(super) fn start_scheduler(state: Arc<AutomationState>) {
         let mut connected = HashSet::new();
         let mut claimed = HashMap::<String, String>::new();
         let mut recovered = HashSet::new();
+        let mut listeners = Listeners::default();
         let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = ticker.tick() => (),
+                _ = state.changed.notified() => (),
+            }
             let Ok(stations) = state.api.storage.list().await else {
                 continue;
             };
+            let mut subscriptions = HashMap::<String, Vec<Route>>::new();
             for station in stations {
                 let duid = &station.duid;
                 if recovered.insert(duid.clone()) {
@@ -52,6 +58,19 @@ pub(super) fn start_scheduler(state: Arc<AutomationState>) {
                     continue;
                 };
                 for scenario in document.scenarios.iter().filter(|s| s.enabled) {
+                    if scenario.trigger == Trigger::HomeAssistant {
+                        if let Some(event) = &scenario.event {
+                            subscriptions
+                                .entry(event.source.clone())
+                                .or_default()
+                                .push(Route {
+                                    duid: duid.clone(),
+                                    scenario_id: scenario.id.clone(),
+                                    trigger: event.clone(),
+                                });
+                        }
+                        continue;
+                    }
                     let Ok(zone) = scenario.timezone.parse::<chrono_tz::Tz>() else {
                         continue;
                     };
@@ -97,21 +116,62 @@ pub(super) fn start_scheduler(state: Arc<AutomationState>) {
                     if let Err(error) =
                         launch(state.clone(), duid.clone(), scenario.id.clone()).await
                     {
-                        let run = Run {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            scenario_id: scenario.id.clone(),
-                            name: scenario.name.clone(),
-                            started_at: Utc::now().to_rfc3339(),
-                            finished_at: Some(Utc::now().to_rfc3339()),
-                            status: "missed".into(),
-                            steps: vec![error],
-                        };
-                        let _ = state.record(duid, &run).await;
+                        missed(&state, duid, scenario, vec![error]).await;
                     }
                 }
             }
+            listeners.sync(&state, subscriptions).await;
         }
     });
+}
+
+async fn missed(
+    state: &AutomationState,
+    duid: &str,
+    scenario: &super::model::Scenario,
+    steps: Vec<String>,
+) {
+    let now = Utc::now().to_rfc3339();
+    let run = Run {
+        id: uuid::Uuid::new_v4().to_string(),
+        scenario_id: scenario.id.clone(),
+        name: scenario.name.clone(),
+        started_at: now.clone(),
+        finished_at: Some(now),
+        status: "missed".into(),
+        steps,
+    };
+    let _ = state.record(duid, &run).await;
+}
+
+pub(super) async fn launch_event(state: &Arc<AutomationState>, route: Route, cause: String) {
+    let Ok(document) = state.document(&route.duid).await else {
+        return;
+    };
+    let Some(scenario) = document
+        .scenarios
+        .iter()
+        .find(|s| {
+            s.id == route.scenario_id
+                && s.enabled
+                && s.trigger == Trigger::HomeAssistant
+                && s.event.as_ref() == Some(&route.trigger)
+        })
+        .cloned()
+    else {
+        return;
+    };
+    if let Err(error) = launch_document(
+        state.clone(),
+        route.duid.clone(),
+        route.scenario_id,
+        document,
+        vec![cause.clone()],
+    )
+    .await
+    {
+        missed(state, &route.duid, &scenario, vec![cause, error]).await;
+    }
 }
 
 pub(super) async fn launch(
@@ -120,6 +180,61 @@ pub(super) async fn launch(
     scenario_id: String,
 ) -> Result<String, String> {
     let document = state.document(&duid).await?;
+    launch_document(state, duid, scenario_id, document, vec![])
+        .await
+        .map(|(id, _)| id)
+}
+
+pub(super) async fn wake(
+    state: Arc<AutomationState>,
+    duid: String,
+    run_id: String,
+    document: Document,
+) {
+    let scenarios: Vec<_> = document
+        .scenarios
+        .iter()
+        .filter(|s| s.enabled && s.trigger == Trigger::Wake)
+        .collect();
+    if scenarios.is_empty() {
+        return;
+    }
+    if let Err(error) = state
+        .api
+        .schedules
+        .wait_for_alarm_stop(&duid, &run_id)
+        .await
+    {
+        for scenario in scenarios {
+            missed(&state, &duid, scenario, vec![error.to_string()]).await;
+        }
+        return;
+    }
+    for scenario in scenarios {
+        let result = launch_document(
+            state.clone(),
+            duid.clone(),
+            scenario.id.clone(),
+            document.clone(),
+            vec!["Нажата кнопка «Встать»".into()],
+        )
+        .await;
+        match result {
+            Ok((_, task)) => {
+                let _ = task.await;
+            }
+            Err(error) => missed(&state, &duid, scenario, vec![error]).await,
+        }
+    }
+}
+
+async fn launch_document(
+    state: Arc<AutomationState>,
+    duid: String,
+    scenario_id: String,
+    document: Document,
+    steps: Vec<String>,
+) -> Result<(String, tokio::task::JoinHandle<()>), String> {
     document.validate()?;
     let scenario = document
         .scenarios
@@ -142,12 +257,12 @@ pub(super) async fn launch(
         started_at: Utc::now().to_rfc3339(),
         finished_at: None,
         status: "running".into(),
-        steps: vec![],
+        steps,
     };
     state.record(&duid, &run).await?;
     running.insert(duid.clone(), (id.clone(), cancel.clone()));
     drop(running);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut run = run;
         let result = tokio::time::timeout(
             Duration::from_secs(600),
@@ -177,7 +292,7 @@ pub(super) async fn launch(
         }
         state.running.lock().await.remove(&duid);
     });
-    Ok(id)
+    Ok((id, task))
 }
 
 async fn execute(

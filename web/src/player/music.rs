@@ -8,8 +8,8 @@ use crate::{api, icons::Icon, state::ControlState};
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
-pub(super) struct Track {
-    uri: String,
+pub(crate) struct Track {
+    pub(crate) uri: String,
     pub name: String,
     pub artists: String,
     pub album: String,
@@ -60,8 +60,8 @@ struct LyricLine {
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
-struct Content {
-    tracks: Vec<Track>,
+pub(crate) struct Content {
+    pub(crate) tracks: Vec<Track>,
     lines: Vec<LyricLine>,
     plain: Option<String>,
     message: Option<String>,
@@ -89,6 +89,10 @@ struct Editor {
 
 fn endpoint(duid: &str) -> String {
     format!("/devices/{}/player/music", api::encoded(duid))
+}
+
+pub(crate) async fn search(state: ControlState, duid: &str, query: &str) -> Result<Content, String> {
+    api::get(state, &format!("{}?op=search&q={}", endpoint(duid), api::encoded(query))).await
 }
 
 async fn refresh(state: ControlState, duid: &str, mut editor: Editor) {
@@ -531,7 +535,7 @@ fn MusicForStation(
                             let generation = *editor.generation.peek() + 1;
                             editor.generation.set(generation); editor.content.set(None); editor.content_error.set(None); editor.content_loading.set(true);
                             spawn(async move {
-                                let result = api::get::<Content>(state, &format!("{}?op=search&q={}", endpoint(&duid), api::encoded(&query))).await;
+                                let result = search(state, &duid, &query).await;
                                 if *editor.generation.peek() != generation { return; }
                                 editor.content_loading.set(false);
                                 match result { Ok(value) => editor.content.set(Some(value)), Err(error) => editor.content_error.set(Some(error)) }

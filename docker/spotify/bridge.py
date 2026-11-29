@@ -372,6 +372,8 @@ class Bridge:
         self.listener = None
         self.state = "stopped"
         self.spotify_silenced = False
+        self.album_track = None
+        self.album_finished = None
         # librespot's state events so far, to wait for the next one
         self.state_changes = 0
         # the last track played to its end / the stream jumped since (a skip, a seek)
@@ -659,6 +661,7 @@ class Bridge:
             if started:
                 self.airplay = "playing"
                 self.scheduled_track = None
+                self.album_track = self.album_finished = None
                 self.events.append(f"{time.strftime('%H:%M:%S')} AirPlay")
             playing, spotify = self.airplay == "playing", self.state == "playing"
         if started:
@@ -720,11 +723,30 @@ class Bridge:
                 self.events.append(f"{time.strftime('%H:%M:%S')} {event}")
             # While Spotify switches songs, late events for the previous song can
             # still arrive. Only retire an occurrence after seeing its own track.
-            if self.scheduled_track and self.track and self.track.get("uri") == self.scheduled_track[1] and (
-                    event in ("paused", "stopped", "end_of_track", "session_disconnected")
-                    or event == "loading" and fields.get("TRACK_ID") and fields["TRACK_ID"] != self.track.get("id")
-                    or event == "track_changed" and fields.get("URI") != self.scheduled_track[1]):
+            current_uri = (self.track or {}).get("uri")
+            current_id = (self.track or {}).get("id")
+            ended = event == "end_of_track" and fields.get("TRACK_ID", current_id) == current_id
+            replaced = ((event == "loading" and fields.get("TRACK_ID") and fields["TRACK_ID"] != current_id)
+                        or (event == "track_changed" and fields.get("URI") != current_uri))
+            released = ended or replaced or event in ("paused", "stopped", "session_disconnected")
+            if self.scheduled_track and self.scheduled_track[1] == current_uri and released:
                 self.scheduled_track = None
+            finished = None
+            if self.album_track and self.album_track[0] == current_uri and released:
+                if ended and self.airplay != "playing":
+                    # The album supplied a playable context for one selection. Close
+                    # this bridge's stream before its automatic successor is delivered.
+                    finished = self.album_track
+                    self.album_finished = finished
+                    self.spotify_silenced = True
+                    self.station.playing = False
+                    if self.listener:
+                        self.listener.closed = True
+                self.album_track = None
+            if self.album_finished and event == "loading" and not self.played_out:
+                # A fresh skip/selection, distinct from the first automatic advance.
+                self.album_finished = None
+                self.spotify_silenced = False
             if self.track and self.state == "playing" and event == "paused" and "POSITION_MS" not in fields:
                 self.track["position_ms"] = (self.track.get("position_ms") or 0) + max(
                     0, int((time.monotonic() - self.track.get("position_at", time.monotonic())) * 1000))
@@ -774,6 +796,7 @@ class Bridge:
             if event in ("playing", "paused", "stopped", "session_disconnected"):
                 self.state_changes += 1
             if event in ("paused", "stopped", "session_disconnected", "session_connected"):
+                self.album_finished = None
                 self.spotify_silenced = False
             state = "paused" if self.spotify_silenced else self.state
             airplay = self.airplay == "playing"
@@ -784,6 +807,8 @@ class Bridge:
             self.lock.notify_all()
         if event != "position_correction":
             log.info("librespot event %s", event)
+        if finished:
+            threading.Thread(target=self.music.finish_album_track, args=(finished,), daemon=True).start()
         if volume_steps:
             self.station.change_volume(volume_steps)
         if state == "playing" and event in ("playing", "seeked") and (restart or not (self.station.playing and self.listening())):
@@ -873,14 +898,16 @@ class Bridge:
 
     def play_selection(self, uri, kind):
         with self.music.lock:
-            self.api.call("play", uri, kind)
+            album = self.api.call("play", uri, kind)
             with self.lock:
                 self.scheduled_track = None
+                self.album_track = (uri, album) if album else None
             self.unmute_selection()
 
     def unmute_selection(self):
         """An accepted selection may arrive before the previous stop's pause event."""
         with self.lock:
+            self.album_finished = None
             if not self.spotify_silenced:
                 return
             self.spotify_silenced = False
@@ -949,6 +976,10 @@ class SpotifyError(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
         self.status = status
+
+
+class RestrictedTrackList(SpotifyError):
+    pass
 
 
 class SpotifyApi:
@@ -1097,6 +1128,9 @@ class SpotifyApi:
                 delay = error.headers.get("Retry-After", "30")
                 self.retry_after = time.monotonic() + (int(delay) if delay.isdigit() else 30)
                 raise SpotifyError("Spotify ограничил частоту запросов; повторите позже", 429) from None
+            if (error.code == 403 and path == "/me/player/play" and method == "PUT"
+                    and "Player command failed: Restriction violated" in detail):
+                raise RestrictedTrackList("Spotify отклонил запуск выбранных треков без контекста", 403) from None
             if error.code in (401, 403):
                 raise SpotifyError("Spotify отказал в доступе: проверьте Premium, доступ аккаунта к приложению "
                                    "и разрешения; при необходимости подключите Spotify повторно", error.code) from None
@@ -1122,7 +1156,21 @@ class SpotifyApi:
         device = {"device_id": self.device_id()}
         if action == "play":
             body = {"uris": [uri]} if kind == "track" else {"context_uri": uri}
-            self.request("PUT", "/me/player/play", device, body)
+            try:
+                self.request("PUT", "/me/player/play", device, body)
+            except RestrictedTrackList:
+                if kind != "track":
+                    raise
+                # Some Connect receivers reject a standalone URI list even for a
+                # playable track. Use the catalog album and start at exactly its URI.
+                track = self.request("GET", "/tracks/" + uri.rsplit(":", 1)[-1]) or {}
+                album = (track.get("album") or {}).get("uri")
+                if not isinstance(album, str) or not re.fullmatch(r"spotify:album:[A-Za-z0-9]{22}", album):
+                    raise SpotifyError("Spotify не вернул альбом для выбранного трека", 404)
+                self.request("PUT", "/me/player/play", device, {
+                    "context_uri": album, "offset": {"uri": uri}, "position_ms": 0,
+                })
+                return album
         elif action == "take_over":
             # a play command reaches a speaker that is not the active device with nothing to resume
             self.request("PUT", "/me/player", body={"device_ids": [device["device_id"]], "play": True})
@@ -1365,6 +1413,26 @@ class MusicService:
             raise SpotifyError("Нужен Spotify URI трека")
         return value
 
+    def finish_album_track(self, finished):
+        # A user can replace the selection while this callback waits for the
+        # account API. Never pause a different song, device or album.
+        uri, album = finished
+        with self.lock:
+            try:
+                with self.owner.lock:
+                    if self.owner.album_finished is not finished:
+                        return
+                player = self.playback(fresh=True, station_only=True)
+                if ((player.get("item") or {}).get("uri") != uri
+                        or (player.get("context") or {}).get("uri") != album or not player.get("is_playing")):
+                    return
+                with self.owner.lock:
+                    if self.owner.album_finished is not finished:
+                        return
+                self.require_api().call("pause")
+            except SpotifyError as error:
+                log.info("Single-track stream ended: %s", error)
+
     def schedule_action(self, body):
         run_id = body.get("run_id")
         if not isinstance(run_id, str) or not 1 <= len(run_id) <= 64:
@@ -1391,7 +1459,7 @@ class MusicService:
                 except SpotifyError as error:
                     return {"duid": STATION_ID, "started": False, "error": str(error)}
                 try:
-                    api.call("play", uri, "track")
+                    album = api.call("play", uri, "track")
                 except SpotifyError as error:
                     if error.status and 400 <= error.status < 500 and error.status != 408:
                         return {"duid": STATION_ID, "started": False, "error": str(error)}
@@ -1402,6 +1470,7 @@ class MusicService:
                     raise
                 with self.owner.lock:
                     self.owner.scheduled_track = (run_id, uri, time.monotonic())
+                    self.owner.album_track = (uri, album) if album else None
                 self.owner.unmute_selection()
                 self.cache.clear()
                 return {"duid": STATION_ID, "started": True}

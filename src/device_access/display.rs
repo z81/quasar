@@ -1,5 +1,4 @@
-//! Bounded overlays for Midi's segmented clock, executed only inside an
-//! user-confirmed shell session. The layout and frame ownership rule follow
+//! Bounded overlays for Midi's segmented clock, from the panel or owner-configured widgets. The layout and frame ownership rule follow
 //! the documented Cucumber implementation in nyakokitsu/luna, gateway.rs.
 //!
 //! This is not a bitmap screen. Text is an approximation on four seven-segment
@@ -150,6 +149,52 @@ fn glyph(byte: u8) -> Result<u8, String> {
         b'Y' => 0b1101110,
         _ => return Err("Дисплей поддерживает цифры, ABCDEFGHIJLNOPQRSTUY, пробел, - и _. Другие буквы не помещаются в семь сегментов".into()),
     })
+}
+
+pub(crate) fn widget_script(
+    values: &[(String, bool)],
+    countdown: bool,
+    degrees: bool,
+) -> Result<String, String> {
+    let mut frames = Vec::new();
+    for (value, colon) in values {
+        let digits: Vec<_> = value.bytes().filter(|b| *b != b'.').collect();
+        if digits.is_empty() || digits.len() > 4 {
+            return Err("Значение не помещается на дисплее".into());
+        }
+        let start = 4 - digits.len();
+        let mut frame = [0; 45];
+        for (i, digit) in digits.into_iter().enumerate() {
+            let mask = glyph(digit)?;
+            for bit in 0..7 {
+                if mask & (1 << bit) != 0 {
+                    frame[(start + i) * 7 + bit] = 120;
+                }
+            }
+        }
+        if let Some(pos) = value.find('.') {
+            // Q2, Q3 (PLUS2), Q4 are the lower dots between successive digits.
+            let index = match start + pos {
+                1 => 42,
+                2 => 29,
+                3 => 43,
+                _ => return Err("Не удалось показать дробь".into()),
+            };
+            frame[index] = 120;
+        }
+        if *colon {
+            frame[28] = 120;
+            frame[29] = 120;
+        }
+        if degrees {
+            frame[30] = 120;
+        }
+        frames.push(frame);
+    }
+    timed_overlay(
+        &frames,
+        &vec![if countdown { 1000 } else { 5000 }; frames.len()],
+    )
 }
 
 fn overlay(frames: &[Frame], brightness: u8, duration_ms: u64) -> Result<String, String> {

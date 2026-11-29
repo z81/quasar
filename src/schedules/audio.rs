@@ -173,20 +173,51 @@ impl Scheduler {
         duid: &str,
         run: &str,
         player: ScheduledPlayer,
-        volume: AlarmVolume,
+        volume: Option<AlarmVolume>,
     ) {
         let service = self.clone();
         let (duid, run) = (duid.to_owned(), run.to_owned());
         tokio::spawn(async move {
             let mut started = false;
             loop {
-                if service.volume_owners.lock().await.get(&duid) != Some(&run) {
-                    break;
+                match service.read().await {
+                    Ok((_, doc))
+                        if !doc.entries.iter().any(|e| {
+                            e.schedule.duid == duid
+                                && e.schedule.active_run_id.as_deref() == Some(&run)
+                        }) =>
+                    {
+                        break
+                    }
+                    Err(_) => {
+                        sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                    _ => {}
                 }
                 match player.phase(&run).await {
                     Ok(Phase::Playing) if !started => {
                         started = true;
-                        service.start_ramp(registry.clone(), &duid, &run, volume);
+                        let _ = service
+                            .change(|doc| {
+                                if let Some(entry) = doc.entries.iter_mut().find(|e| {
+                                    e.schedule.duid == duid
+                                        && e.schedule.active_run_id.as_deref() == Some(&run)
+                                }) {
+                                    entry.schedule.status = "ringing".into();
+                                    entry.schedule.updated_at = stamp(Utc::now());
+                                    if let Some(trace) = &mut entry.schedule.last_run_trace {
+                                        trace.note(
+                                            "Мост подтвердил воспроизведение выбранного трека",
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            })
+                            .await;
+                        if let Some(volume) = volume {
+                            service.start_ramp(registry.clone(), &duid, &run, volume);
+                        }
                     }
                     Ok(Phase::Ended) => {
                         // The provider released this occurrence (finished, paused, or replaced).

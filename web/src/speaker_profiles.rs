@@ -10,7 +10,37 @@ struct Profile {
     id: String,
     name: String,
     preferences: String,
+    #[serde(default)]
+    music: MusicPreference,
 }
+#[derive(Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+struct MusicPreference {
+    source: Option<String>,
+    radio_style: String,
+}
+
+fn music_body(source: &str, radio_style: &str) -> serde_json::Value {
+    json!({"source": (source != "inherit").then_some(source), "radio_style": radio_style.trim()})
+}
+
+#[component]
+fn PersonalMusic(mut source: Signal<String>, mut radio_style: Signal<String>) -> Element {
+    rsx! {
+        crate::controls::Select {
+            label: "Музыка по голосу", value: source(),
+            options: [("inherit", "Как на колонке"), ("spotify", "Spotify"), ("generated", "AI-радио"), ("ask", "Спрашивать")]
+                .into_iter().map(|(id, label)| (id.into(), label.into())).collect(),
+            onchange: move |value: String| source.set(value)
+        }
+        if source() == "generated" {
+            label { class: "form-field", span { "Любимый стиль радио" }
+                input { maxlength: "400", value: radio_style, placeholder: "Например, спокойный джаз без вокала", oninput: move |e| radio_style.set(e.value()) }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 struct Enrollment {
     device: String,
@@ -42,7 +72,7 @@ pub fn SpeakerProfiles(state: ControlState) -> Element {
     if duid.is_empty() {
         return rsx! { div { class: "card history-empty", Icon { name: "speaker", size: 28 } h3 { "Выберите колонку" } p { "Для обучения голосов нужна подключённая колонка." } } };
     }
-    rsx! { SpeakerPanel { key: "{duid}", state, duid } }
+    rsx! { for duid in [duid] { SpeakerPanel { key: "{duid}", state, duid } } }
 }
 
 #[component]
@@ -53,6 +83,8 @@ fn SpeakerPanel(state: ControlState, duid: String) -> Element {
     let mut busy = use_signal(|| false);
     let mut name = use_signal(String::new);
     let mut preferences = use_signal(String::new);
+    let source = use_signal(|| "inherit".to_string());
+    let radio_style = use_signal(String::new);
     let mut consent = use_signal(|| false);
     let poll_duid = duid.clone();
     use_future(move || {
@@ -120,7 +152,7 @@ fn SpeakerPanel(state: ControlState, duid: String) -> Element {
                     form { onsubmit: move |event| {
                         event.prevent_default();
                         if busy() || !consent() || !available || !connected || name.read().trim().is_empty() { return; }
-                        let body = json!({"duid":start_duid,"name":name.read().trim(),"preferences":preferences(),"consent":consent()});
+                        let body = json!({"duid":start_duid,"name":name.read().trim(),"preferences":preferences(),"consent":consent(),"music":music_body(&source(),&radio_style())});
                         busy.set(true); feedback.set(None);
                         spawn(async move {
                             match api::mutate(state,"POST","/settings/speakers/enrollment",Some(&body)).await {
@@ -132,6 +164,7 @@ fn SpeakerPanel(state: ControlState, duid: String) -> Element {
                     },
                         label { class: "form-field", span { "Имя" } input { value: "{name}", maxlength: "80", required: true, placeholder: "Как к вам обращаться", oninput: move |e| name.set(e.value()) } }
                         label { class: "form-field", span { "Предпочтения" } textarea { value: "{preferences}", maxlength: "2000", placeholder: "Например: короткие ответы, любимые жанры музыки", oninput: move |e| preferences.set(e.value()) } }
+                        PersonalMusic { source, radio_style }
                         label { class: "toggle-field", span { strong { "Согласие на обучение голоса" } small { "Человек согласен сохранить голосовой отпечаток. Аудиозаписи не сохраняются. Профиль можно удалить в любой момент." } } input { r#type: "checkbox", checked: consent(), onchange: move |e| consent.set(e.checked()) } }
                         p { class: "form-help", "Нужны три разных фразы, каждая не короче трёх секунд речи. После старта произносите их по очереди, начиная со слова активации. Отпечатки остаются на вашем сервере; обычное распознавание речи работает с настроенным провайдером." }
                         div { class: "settings-actions", button { class: "button primary", r#type: "submit", disabled: busy() || !consent() || !available || !connected || name.read().trim().is_empty(), "Начать обучение · 2 минуты" } }
@@ -151,6 +184,8 @@ fn SpeakerPanel(state: ControlState, duid: String) -> Element {
 fn ProfileEditor(state: ControlState, profile: Profile) -> Element {
     let mut name = use_signal(|| profile.name.clone());
     let mut preferences = use_signal(|| profile.preferences.clone());
+    let source = use_signal(|| profile.music.source.clone().unwrap_or_else(|| "inherit".into()));
+    let radio_style = use_signal(|| profile.music.radio_style.clone());
     let mut busy = use_signal(|| false);
     let mut deleting = use_signal(|| false);
     let mut feedback = use_signal(|| None::<String>);
@@ -161,7 +196,7 @@ fn ProfileEditor(state: ControlState, profile: Profile) -> Element {
             h3 { "{profile.name}" }
             form { onsubmit: move |event| {
                 event.prevent_default(); if busy() { return; } busy.set(true);
-                let body = json!({"name": name(), "preferences": preferences()});
+                let body = json!({"name": name(), "preferences": preferences(), "music": music_body(&source(), &radio_style())});
                 let url = format!("/settings/speakers/profiles/{}", api::encoded(&save_id));
                 spawn(async move {
                     match api::mutate(state,"PATCH",&url,Some(&body)).await { Ok(_) => feedback.set(Some("Профиль сохранён.".into())), Err(e) => feedback.set(Some(e)) }
@@ -170,6 +205,7 @@ fn ProfileEditor(state: ControlState, profile: Profile) -> Element {
             },
                 label { class: "form-field", span { "Имя" } input { value: "{name}", maxlength: "80", required: true, oninput: move |e| name.set(e.value()) } }
                 label { class: "form-field", span { "Предпочтения" } textarea { value: "{preferences}", maxlength: "2000", oninput: move |e| preferences.set(e.value()) } }
+                PersonalMusic { source, radio_style }
                 div { class: "settings-actions", button { class: "button primary", r#type: "submit", disabled: busy(), "Сохранить" }
                     button { class: "button secondary", r#type: "button", disabled: busy(), onclick: move |_| deleting.set(!deleting()), "Удалить профиль" }
                 }

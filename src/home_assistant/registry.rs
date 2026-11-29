@@ -155,6 +155,37 @@ pub(crate) async fn event_visible(address: &str, token: &str, entity_id: &str) -
     Ok(true)
 }
 
+/// Home Assistant expands recurrence and exceptions within the requested range.
+pub(crate) async fn calendar_starts(
+    address: &str,
+    token: &str,
+    entity_id: &str,
+) -> Result<Vec<chrono::DateTime<chrono::Utc>>> {
+    ensure!(
+        event_visible(address, token, entity_id).await?,
+        "calendar is not published"
+    );
+    let mut socket = connect(address, token).await?;
+    let now = chrono::Utc::now();
+    let response = request_message(&mut socket, 1, json!({
+        "type":"call_service","domain":"calendar","service":"get_events",
+        "target":{"entity_id":entity_id},"return_response":true,
+        "service_data":{"start_date_time":(now-chrono::Duration::days(2)).to_rfc3339(),"end_date_time":(now+chrono::Duration::days(16)).to_rfc3339()}
+    })).await?;
+    let events = response["response"][entity_id]["events"]
+        .as_array()
+        .context("calendar response missing events")?;
+    let mut starts = vec![];
+    for event in events {
+        let start = event["start"].as_str().context("event missing start")?;
+        if chrono::NaiveDate::parse_from_str(start, "%Y-%m-%d").is_ok() {
+            continue;
+        }
+        starts.push(chrono::DateTime::parse_from_rfc3339(start)?.with_timezone(&chrono::Utc));
+    }
+    Ok(starts)
+}
+
 async fn snapshot(socket: &mut Socket) -> Result<Registry> {
     // Require the exposure list. Reading all states must not expand Assist's scope.
     let exposed = request(socket, 1, "homeassistant/expose_entity/list").await?;

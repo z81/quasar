@@ -7,6 +7,7 @@ description = "Yandex Station (Quasar) emulator with an OpenRouter-powered voice
 license = "GPL-3.0"
 
 [dependencies]
+unicode-segmentation = "1.13"
 anyhow = "1"
 hex = "0.4"
 jsonwebtoken = "9"

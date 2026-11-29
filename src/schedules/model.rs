@@ -35,7 +35,8 @@ impl AlarmVolume {
     pub fn validate(self) -> Result<()> {
         if self.target > 100 || self.start > self.target || self.ramp_seconds > 300 {
             return Err(ScheduleError::Invalid(
-                "Громкость должна нарастать в пределах 0–100%, длительность — от 0 до 300 секунд".into(),
+                "Громкость должна нарастать в пределах 0–100%, длительность — от 0 до 300 секунд"
+                    .into(),
             ));
         }
         Ok(())
@@ -60,6 +61,45 @@ fn timer_title() -> String {
     "Таймер".into()
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Rule {
+    Shifts {
+        start: String,
+        work_days: u8,
+        rest_days: u8,
+    },
+    Meetings {
+        source: String,
+        entity_id: String,
+        before_minutes: u16,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RunTrace {
+    pub due_at: String,
+    pub run_id: Option<String>,
+    pub events: Vec<TraceEvent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TraceEvent {
+    pub at: String,
+    pub message: String,
+}
+
+impl RunTrace {
+    pub(super) fn note(&mut self, message: &str) {
+        if !self.events.iter().any(|step| step.message == message) {
+            self.events.push(TraceEvent {
+                at: super::time::stamp(chrono::Utc::now()),
+                message: message.to_owned(),
+            });
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
@@ -72,6 +112,9 @@ pub struct Input {
     pub music: Option<ScheduleMusic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<AlarmVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
+    #[serde(default)]
     pub time: String,
     #[serde(default)]
     pub date: Option<String>,
@@ -97,6 +140,9 @@ pub struct Schedule {
     pub music: Option<ScheduleMusic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<AlarmVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
+    #[serde(default)]
     pub time: String,
     pub date: Option<String>,
     pub weekdays: Vec<u8>,
@@ -104,6 +150,12 @@ pub struct Schedule {
     pub enabled: bool,
     pub next_run_at: Option<String>,
     pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_trace: Option<RunTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upcoming: Vec<String>,
     pub status: String,
     pub last_error: Option<String>,
     pub active_run_id: Option<String>,
@@ -128,6 +180,7 @@ impl Schedule {
             text: self.text.clone(),
             music: self.music.clone(),
             volume: self.volume,
+            rule: self.rule.clone(),
             time: self.time.clone(),
             date: self.date.clone(),
             weekdays: self.weekdays.clone(),
@@ -173,14 +226,60 @@ pub(super) struct Entry {
     #[serde(flatten)]
     pub schedule: Schedule,
     pub regular_next_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meetings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumed_meeting_days: Vec<String>,
     pub claim: Option<Claim>,
 }
 
 impl Entry {
+    pub(super) fn trace(&mut self, due: chrono::DateTime<chrono::Utc>) -> &mut RunTrace {
+        let due_at = super::time::stamp(due);
+        if self
+            .schedule
+            .last_run_trace
+            .as_ref()
+            .is_none_or(|r| r.due_at != due_at)
+        {
+            self.schedule.last_run_trace = Some(RunTrace {
+                due_at,
+                run_id: None,
+                events: Vec::new(),
+            });
+        }
+        self.schedule.last_run_trace.as_mut().unwrap()
+    }
+
+    pub(super) fn consume_meeting(&mut self, due: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        if let Some(Rule::Meetings { before_minutes, .. }) = &self.schedule.rule {
+            let zone = self
+                .schedule
+                .timezone
+                .parse::<chrono_tz::Tz>()
+                .map_err(|_| ScheduleError::Unavailable)?;
+            let day = (due + chrono::Duration::minutes(i64::from(*before_minutes)))
+                .with_timezone(&zone)
+                .date_naive()
+                .to_string();
+            let oldest = (chrono::Utc::now() - chrono::Duration::days(3))
+                .with_timezone(&zone)
+                .date_naive()
+                .to_string();
+            self.consumed_meeting_days
+                .retain(|existing| *existing >= oldest);
+            if !self.consumed_meeting_days.contains(&day) {
+                self.consumed_meeting_days.push(day);
+            }
+        }
+        Ok(())
+    }
+
     pub fn refresh_next(&mut self) {
         self.schedule.next_run_at = if self.schedule.enabled {
             self.regular_next_at
                 .iter()
+                .filter(|_| self.schedule.calendar_error.is_none())
                 .chain(self.schedule.snoozed_until.iter())
                 .min()
                 .cloned()

@@ -97,3 +97,21 @@ pub fn calendar_date(value: &str) -> String {
         value.to_string()
     }
 }
+
+pub fn clock(value: &str, timezone: &str) -> String {
+    let date = Date::new(&value.into());
+    formatter(
+        "ru-RU",
+        timezone,
+        &[
+            ("hour", "2-digit"),
+            ("minute", "2-digit"),
+            ("hourCycle", "h23"),
+        ],
+    )
+    .format()
+    .call1(&Object::new(), &date)
+    .ok()
+    .and_then(|v| v.as_string())
+    .unwrap_or_default()
+}

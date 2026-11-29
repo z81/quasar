@@ -46,6 +46,8 @@ struct Begin {
     #[serde(default)]
     preferences: String,
     consent: bool,
+    #[serde(default)]
+    music: crate::speaker::MusicPreference,
 }
 
 async fn begin(State(state): State<Arc<ApiState>>, Json(body): Json<Begin>) -> Response {
@@ -70,7 +72,7 @@ async fn begin(State(state): State<Arc<ApiState>>, Json(body): Json<Begin>) -> R
     }
     match context
         .speakers
-        .begin(body.duid, body.name, body.preferences)
+        .begin(body.duid, body.name, body.preferences, body.music)
         .await
     {
         Ok(()) => Json(json!({"ok": true})).into_response(),
@@ -95,6 +97,7 @@ async fn remove(State(state): State<Arc<ApiState>>, Path(id): Path<String>) -> R
 struct Update {
     name: String,
     preferences: String,
+    music: Option<crate::speaker::MusicPreference>,
 }
 
 async fn update(
@@ -102,9 +105,9 @@ async fn update(
     Path(id): Path<String>,
     Json(body): Json<Update>,
 ) -> Response {
-    match state.runtime.snapshot().speakers.update(&id, body.name, body.preferences).await {
+    match state.runtime.snapshot().speakers.update(&id, body.name, body.preferences, body.music).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(_) => invalid("Не удалось сохранить профиль. Проверьте имя (1–80 символов) и предпочтения (до 2000 символов)."),
+        Err(_) => invalid("Не удалось сохранить профиль. Проверьте имя, предпочтения и стиль радио."),
     }
 }
 

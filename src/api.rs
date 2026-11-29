@@ -64,6 +64,7 @@ pub fn router(state: Arc<ApiState>, auth: Arc<crate::auth::AuthManager>) -> Rout
         .merge(crate::dnd_api::router(auth.clone()))
         .merge(crate::server_settings_api::router(auth.clone()))
         .merge(crate::tts_library::router(auth.clone()))
+        .merge(crate::spoken::router(auth.clone()))
         .route(
             "/devices/{duid}/player",
             get(player_status).post(player_action),
@@ -78,6 +79,7 @@ pub fn router(state: Arc<ApiState>, auth: Arc<crate::auth::AuthManager>) -> Rout
         .fallback(|| async { (StatusCode::NOT_FOUND, "NOT_FOUND") })
         .with_state(state.clone())
         .merge(crate::device_access::router(state.clone(), auth.clone()))
+        .merge(crate::display_widgets::router(state.clone(), auth.clone()))
         .merge(crate::animation_presets::router(state.clone(), auth.clone()))
         .merge(crate::automations::router(state.clone(), auth.clone()))
         .merge(crate::device_tools::router(state.clone(), auth.clone()))

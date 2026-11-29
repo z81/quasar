@@ -89,6 +89,47 @@ impl Delivery for StationDelivery {
         self.registry.is_connected(duid)
     }
 
+    async fn calendars(&self) -> Result<Vec<crate::schedules::CalendarChoice>> {
+        let mut choices = vec![];
+        for snapshot in self.context()?.mcp.dashboard().await {
+            if snapshot.stale || snapshot.grouping != "registry" {
+                continue;
+            }
+            for entity in snapshot
+                .devices
+                .into_iter()
+                .flat_map(|device| device.entities)
+            {
+                if entity.domain == "calendar" {
+                    choices.push(crate::schedules::CalendarChoice {
+                        source: snapshot.source.clone(),
+                        entity_id: entity.id,
+                        name: entity.name,
+                    });
+                }
+            }
+        }
+        choices.sort_by(|a, b| {
+            (&a.name, &a.source, &a.entity_id).cmp(&(&b.name, &b.source, &b.entity_id))
+        });
+        Ok(choices)
+    }
+
+    async fn meetings(&self, source: &str, entity_id: &str) -> Result<Vec<chrono::DateTime<Utc>>> {
+        let runtime = self.context()?;
+        let server = runtime
+            .config
+            .mcp_servers
+            .iter()
+            .find(|s| s.prefix == source)
+            .context("unknown calendar source")?;
+        let token = server
+            .token
+            .as_deref()
+            .context("calendar source missing token")?;
+        crate::home_assistant::registry::calendar_starts(&server.url, token, entity_id).await
+    }
+
     async fn deliver(&self, item: &Schedule, run_id: &str) -> Result<()> {
         if item.kind == Kind::Reminder {
             // Queue the spoken text independently so even an ambiguous or slow
@@ -132,7 +173,15 @@ impl Delivery for StationDelivery {
             .await;
         let native = self.registry.alarm_support(&item.duid) != Some(false);
         if let Some(music) = &item.music {
-            if let Some(player) = context
+            let provider = match music.source {
+                MusicSource::Spotify => "Spotify",
+                MusicSource::Generated => "Stable Audio",
+            };
+            let _ = context
+                .schedules
+                .note_run(&item.duid, run_id, &format!("Выбран трек · {provider}"))
+                .await;
+            let fallback_reason = if let Some(player) = context
                 .remote
                 .scheduled_player(&item.duid, music.source)
                 .await
@@ -146,19 +195,33 @@ impl Delivery for StationDelivery {
                 if !configured {
                     tracing::warn!(schedule_id = %item.id, "no fresh volume report, using current station volume");
                 }
+                let _ = context
+                    .schedules
+                    .note_run(&item.duid, run_id, "Запрошен запуск у музыкального моста")
+                    .await;
                 if player.play(run_id, &music.track_id).await? {
-                    if let Some(volume) = item.volume.filter(|_| configured) {
-                        context.schedules.watch_music(
-                            self.registry.clone(),
-                            &item.duid,
-                            run_id,
-                            player,
-                            volume,
-                        );
-                    }
+                    // Playback has already been requested; diagnostics must never prevent cleanup.
+                    let _ = context
+                        .schedules
+                        .note_run(&item.duid, run_id, "Музыкальный мост принял команду")
+                        .await;
+                    context.schedules.watch_music(
+                        self.registry.clone(),
+                        &item.duid,
+                        run_id,
+                        player,
+                        item.volume.filter(|_| configured),
+                    );
                     return Ok(());
                 }
-            }
+                "Музыкальный мост отклонил запуск трека"
+            } else {
+                "Для этой колонки не найден доступный музыкальный мост"
+            };
+            let _ = context
+                .schedules
+                .note_run(&item.duid, run_id, fallback_reason)
+                .await;
             context
                 .schedules
                 .prepare_volume(&self.registry, &item.duid, run_id, None, restored)
@@ -172,6 +235,14 @@ impl Delivery for StationDelivery {
             tracing::warn!(schedule_id = %item.id, ?music.source, "alarm track unavailable, using fallback");
             if !native {
                 self.speak(item, item.title.clone()).await?;
+                let _ = context
+                    .schedules
+                    .note_run(
+                        &item.duid,
+                        run_id,
+                        "Колонке отправлено голосовое объявление",
+                    )
+                    .await;
                 return Ok(());
             }
         } else {
@@ -197,6 +268,14 @@ impl Delivery for StationDelivery {
             ),
             "Колонка отключилась до отправки будильника"
         );
+        let _ = context
+            .schedules
+            .note_run(
+                &item.duid,
+                run_id,
+                "Колонке отправлена команда штатного звонка",
+            )
+            .await;
         // A successful enqueue is not confirmation that sound was played.
         Ok(())
     }

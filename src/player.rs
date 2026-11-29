@@ -235,6 +235,15 @@ async fn bridge_state(remote: &RemoteServers, duid: &str, native: &PlayerStatus)
     let metadata = json!({"serverType":"quasar", "deviceId":duid});
     let entries = remote.state(duid, &metadata).await;
     let bridge = entries.get("player").and_then(|(_, value)| serde_json::from_str::<Value>(value).ok());
+    if let Some(value) = entries.get("spoken_audio").and_then(|(_, v)| serde_json::from_str::<Value>(v).ok()) {
+        let this_stream = native.stream_id.is_some() && native.stream_id.as_deref() == value["stream_id"].as_str();
+        let paused_here = value["state"] == "paused" && !matches!(native.state.as_str(), "playing" | "buffering")
+            && bridge.as_ref().is_none_or(|p| p["state"] != "playing");
+        if value["duid"] == duid && (this_stream || paused_here)
+            && matches!(value["state"].as_str(), Some("playing" | "buffering" | "paused")) {
+            return Some(value);
+        }
+    }
     if let Some((_, value)) = entries.get("generated_music") {
         if let Ok(mut value) = serde_json::from_str::<Value>(value) {
             if value["duid"].as_str() == Some(duid)
@@ -302,7 +311,7 @@ pub async fn status(
             }
         }
         player.capabilities.resume = player.connected && !native_other_source
-            && remote.owns(if bridge["source"] == "Stable Audio" { "resume_generated_music" } else { "speaker_player_resume" });
+            && remote.owns(if matches!(bridge["source"].as_str(), Some("Stable Audio" | "Книги и подкасты")) { "resume_generated_music" } else { "speaker_player_resume" });
         let spotify = bridge["source"].as_str() == Some("Spotify");
         player.capabilities.next =
             player.connected && !native_other_source && spotify && remote.owns("spotify_next");
@@ -370,7 +379,7 @@ pub async fn action(
         .is_some_and(|id| id.starts_with("quasar-stable-audio-"));
     if matches!(name, "pause" | "resume")
         && (generated || name == "resume"
-            && status(registry, remote, duid).await.source.as_deref() == Some("Stable Audio"))
+            && matches!(status(registry, remote, duid).await.source.as_deref(), Some("Stable Audio" | "Книги и подкасты")))
     {
         let function = match name {
             "pause" => "pause_generated_music",

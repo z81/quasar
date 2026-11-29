@@ -187,7 +187,7 @@ fn StationToday(mut state: ControlState, duid: String) -> Element {
                         }
                     }
                     if let Some(item) = &alarm {
-                        button { r#type: "button", class: "ocean-alarm-time", aria_label: "Открыть будильники", onclick: move |_| state.panel.set(Panel::Schedules), "{item.time}" }
+                        button { r#type: "button", class: "ocean-alarm-time", aria_label: "Открыть будильники", onclick: move |_| state.panel.set(Panel::Schedules), "{item.display_time()}" }
                         p { class: "ocean-alarm-caption", "{item.repetition()}" }
                         if item.active() || !item.enabled || matches!(item.status.as_str(), "failed" | "missed") {
                             p { class: "ocean-alarm-status", "{item.status_label()}" }

@@ -11,6 +11,7 @@ use crate::{
 pub(crate) mod music;
 pub(crate) mod sleep;
 mod generated;
+mod spoken;
 pub(crate) use generated::library as generated_library;
 
 #[component]
@@ -53,12 +54,13 @@ pub fn MusicPage(state: ControlState) -> Element {
 fn StationMusic(mut state: ControlState) -> Element {
     let external = use_signal(|| None::<music::ExternalPlayback>);
     let status = use_signal(|| None::<generated::Status>);
-    let mut choice = use_signal(|| None::<bool>);
+    let mut choice = use_signal(|| None::<&'static str>);
     let duid = (state.selected)();
     let playing_elsewhere = external.read().is_some() || state.player.read().as_ref()
         .is_some_and(|p| p.state == "playing" && p.source.as_deref() != Some("Stable Audio"));
     let auto_generated = status.read().as_ref().is_some_and(|s| s.active() || (s.ready && !playing_elsewhere));
-    let show_generated = choice().unwrap_or(auto_generated);
+    let section = choice().unwrap_or(if auto_generated { "generated" } else { "player" });
+    let show_generated = section == "generated";
     rsx! {
         div { class: "page-heading gm-page-heading",
             h1 { "Музыка" }
@@ -68,20 +70,22 @@ fn StationMusic(mut state: ControlState) -> Element {
         }
         if !duid.is_empty() {
             div { class: "music-view-switch", role: "group", aria_label: "Раздел музыки",
-                button { r#type: "button", aria_pressed: !show_generated, onclick: move |_| choice.set(Some(false)),
+                button { r#type: "button", aria_pressed: section == "player", onclick: move |_| choice.set(Some("player")),
                     Icon { name: "speaker", size: 17 } "Плеер"
                 }
-                button { r#type: "button", aria_pressed: show_generated, onclick: move |_| choice.set(Some(true)),
+                button { r#type: "button", aria_pressed: show_generated, onclick: move |_| choice.set(Some("generated")),
                     Icon { name: "music", size: 17 } "Своя музыка"
                 }
+                button { r#type: "button", aria_pressed: section == "spoken", onclick: move |_| choice.set(Some("spoken")), "Книги и подкасты" }
             }
         }
-        div { hidden: show_generated, onfocusin: move |_| choice.set(Some(false)),
+        div { hidden: section != "player", onfocusin: move |_| choice.set(Some("player")),
             PlayerControls { state, expanded: true, external }
         }
         if !duid.is_empty() {
+            if section == "spoken" { spoken::Books { state, duid: duid.clone() } }
             sleep::SleepTimer { state }
-            div { hidden: !show_generated, onfocusin: move |_| choice.set(Some(true)),
+            div { hidden: !show_generated, onfocusin: move |_| choice.set(Some("generated")),
                 generated::GeneratedForStation { state, duid, status }
             }
         }

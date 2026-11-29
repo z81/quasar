@@ -40,6 +40,7 @@ pub struct ConnectionRegistry {
     connections: Arc<Mutex<HashMap<String, DeviceConnections>>>,
     next_id: Arc<AtomicU64>,
     pub player: crate::player::PlayerRegistry,
+    pub(crate) widgets: crate::display_widgets::Registry,
     pub smart_home: crate::smart_home::Registry,
     timezones: Arc<Mutex<HashMap<String, String>>>,
     reported_timezones: Arc<Mutex<HashMap<String, String>>>,

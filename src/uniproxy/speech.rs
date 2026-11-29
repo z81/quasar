@@ -323,6 +323,7 @@ fn synthesize(
     syntheses.spawn(async move {
         tracing::debug!("synthesizing '{text}'");
         let started = Instant::now();
+        let text = context.pronunciations.pronounce(text).await;
         let synthesized = if style == SpeechStyle::Whisper {
             synthesize_whisper(&context, &text, &pcm, started).await
         } else { match context.config.tts_provider {
@@ -476,17 +477,7 @@ async fn synthesize_local(
 ) -> Result<Synthesis> {
     let config = &context.config;
     let local = context.local_tts.as_ref().context("Локальный синтез речи не настроен")?;
-    let speech = local.speech_stream(
-        &config.local_tts_model,
-        voice,
-        &None,
-        1.0,
-        TtsFormat::Pcm,
-        text,
-        // Qwen's default 0.9 can substitute consonants in short Russian
-        // replies; 0.65 kept the checked phrases intact with the same voice.
-        Some(0.65),
-    ).await?;
+    let speech = local.local_speech(&config.local_tts_model, voice, text).await?;
     Ok(forward(speech, pcm, started).await?.labelled(format!("qwen-local:{voice}")))
 }
 

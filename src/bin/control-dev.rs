@@ -105,10 +105,16 @@ async fn main() -> Result<()> {
 
 async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let body = match to_bytes(body, 2 * 1024 * 1024).await {
-        Ok(body) => body,
-        Err(_) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "Request body exceeds 2 MiB").into_response()
+    let upload = parts.uri.path().ends_with("/spoken-upload");
+    let body = if upload {
+        reqwest::Body::wrap_stream(body.into_data_stream())
+    } else {
+        match to_bytes(body, 2 * 1024 * 1024).await {
+            Ok(body) => reqwest::Body::from(body),
+            Err(_) => {
+                return (StatusCode::PAYLOAD_TOO_LARGE, "Request body exceeds 2 MiB")
+                    .into_response()
+            }
         }
     };
     let uri = parts.uri.path_and_query().map_or("/", |uri| uri.as_str());
@@ -134,6 +140,9 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         } else {
             request = request.header(header::ORIGIN, origin);
         }
+    }
+    if upload {
+        request = request.timeout(Duration::from_secs(1800));
     }
     let upstream =
         match request.body(body).send().await {

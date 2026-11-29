@@ -49,6 +49,7 @@ impl Scheduler {
                 text: String::new(),
                 music: None,
                 volume: None,
+                rule: None,
                 time: String::new(),
                 date: None,
                 weekdays: Vec::new(),
@@ -56,6 +57,9 @@ impl Scheduler {
                 enabled: true,
                 next_run_at: Some(deadline.clone()),
                 last_run_at: None,
+                last_run_trace: None,
+                calendar_error: None,
+                upcoming: vec![],
                 status: "scheduled".into(),
                 last_error: None,
                 active_run_id: None,
@@ -70,6 +74,8 @@ impl Scheduler {
             doc.entries.push(Entry {
                 schedule: schedule.clone(),
                 regular_next_at: Some(deadline),
+                meetings: vec![],
+                consumed_meeting_days: vec![],
                 claim: None,
             });
             Ok(schedule)

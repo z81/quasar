@@ -217,6 +217,7 @@ fn Session(
                 AccessMode::Display => rsx! {
                     crate::ring_light::RingLight { state, duid: preview_duid.clone(), bridge, ready: shell_ready, status: display_status, busy: display_busy }
                     crate::ring_light::RingLight { state, duid: preview_duid.clone(), bridge, ready: shell_ready, status: display_status, busy: display_busy, logo: true }
+                    crate::display_widgets::DisplayWidgets {state, duid: preview_duid.clone()}
                     crate::midi_display::MidiDisplay { state, duid: preview_duid.clone(), bridge, ready: shell_ready, status: display_status, busy: display_busy }
                 },
                 AccessMode::Files if shell_ready() => rsx! { files::FileBrowser { bridge, data: file_state } },

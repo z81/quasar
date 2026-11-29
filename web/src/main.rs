@@ -8,6 +8,7 @@ mod device_access;
 mod device_tools;
 mod display_settings;
 mod display_studio;
+mod display_widgets;
 mod dnd_settings;
 mod favorites;
 mod history;
@@ -17,6 +18,7 @@ mod maintenance;
 mod midi_display;
 mod overview;
 mod packages;
+mod pronunciations;
 mod pages;
 mod player;
 mod ring_light;
@@ -85,14 +87,16 @@ fn App() -> Element {
             TimeoutFuture::new(10_000).await;
         }
     });
-    use_future(move || async move {
+    let history_allowed = use_memo(move || state.allowed());
+    use_resource(move || async move {
+        if !history_allowed() {
+            return;
+        }
         loop {
-            if state.allowed() {
-                api::refresh_history(state).await;
-            }
+            api::refresh_history(state).await;
             let active = state
                 .history
-                .read()
+                .peek()
                 .iter()
                 .any(|entry| matches!(entry.status.as_str(), "queued" | "running"));
             TimeoutFuture::new(if active { 2_000 } else { 10_000 }).await;

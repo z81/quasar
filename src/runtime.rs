@@ -22,14 +22,15 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub async fn new(
+    pub(crate) async fn new(
         config: Config,
         weather: Arc<WeatherService>,
         schedules: Arc<Scheduler>,
         speakers: Arc<crate::speaker::SpeakerService>,
         whisper: Arc<crate::whisper::WhisperService>,
+        pronunciations: Arc<crate::tts_library::pronunciation::Dictionary>,
     ) -> Result<Arc<Self>> {
-        let prepared = prepare(config, weather.clone(), schedules.clone(), speakers.clone(), whisper.clone(), None).await?;
+        let prepared = prepare(config, weather.clone(), schedules.clone(), speakers.clone(), whisper.clone(), pronunciations, None).await?;
         crate::logging::apply(&prepared.config.log_filter);
         crate::time_zone::set_default(prepared.config.timezone.as_deref());
         prepared.mcp.start();
@@ -59,6 +60,7 @@ impl Runtime {
             self.schedules.clone(),
             self.speakers.clone(),
             self.whisper.clone(),
+            current.pronunciations.clone(),
             Some(&current),
         )
         .await
@@ -87,6 +89,7 @@ async fn prepare(
     schedules: Arc<Scheduler>,
     speakers: Arc<crate::speaker::SpeakerService>,
     whisper: Arc<crate::whisper::WhisperService>,
+    pronunciations: Arc<crate::tts_library::pronunciation::Dictionary>,
     previous: Option<&UniproxyContext>,
 ) -> Result<Arc<UniproxyContext>> {
     let openrouter = crate::openrouter::OpenRouter::new(
@@ -224,6 +227,7 @@ async fn prepare(
         whisper,
         whisper_tts,
         local_tts,
+        pronunciations,
         recent_voices: previous
             .filter(|old| old.config.local_tts_url == config.local_tts_url)
             .map(|old| old.recent_voices.clone())

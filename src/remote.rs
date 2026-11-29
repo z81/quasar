@@ -102,8 +102,10 @@ impl RemoteServers {
             .contains_key(name)
     }
 
+    pub(crate) fn audio_library_client(&self) -> &reqwest::Client { &self.client }
+
     /// Forward the configured Stable Audio token only to its own library.
-    fn generated_library_url(&self, duid: &str, path: &str) -> Option<reqwest::Url> {
+    pub(crate) fn generated_library_url(&self, duid: &str, path: &str) -> Option<reqwest::Url> {
         let owner = self
             .owners
             .read()

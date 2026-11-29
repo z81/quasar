@@ -57,6 +57,7 @@ pub async fn action(
         Some("stop") => "stop_music_radio",
         Some("pause") => "pause_generated_music",
         Some("resume") => "resume_generated_music",
+        Some("save_recent") => "save_recent_radio_track",
         Some("save") => "save_generated_track",
         Some("play_track") => "play_generated_track",
         Some("play_playlist") => "play_generated_playlist",

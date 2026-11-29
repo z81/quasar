@@ -634,6 +634,20 @@ impl Request {
             });
             return;
         }
+        if !turn.external_event {
+            if let Some(entry) = self.registry.widgets.for_phrase(&self.device_id, &turn.text) {
+                let result = crate::display_widgets::show_sensor(&self.control.storage, &self.context.mcp, &self.device_id, &entry).await;
+                if let Some(feedback) = &self.feedback {
+                    match &result {
+                        Ok(_) => { feedback.action("display_widget", "completed", None).await; feedback.completed().await; }
+                        Err(error) => feedback.failed(error).await,
+                    }
+                }
+                let _ = parts.send(AgentOutput { directives: Vec::new(), finished: true, should_listen: false, voice: None, style: None,
+                    text: OutputText::Complete(result.err().unwrap_or_default()) });
+                return;
+            }
+        }
         if !self.context.processor_ready() {
             if let Some(feedback) = &self.feedback {
                 feedback.failed("Языковая модель не настроена. Откройте настройки сервера Quasar.").await;
@@ -656,9 +670,22 @@ impl Request {
             tracing::warn!("cannot read station music source: {error}");
             crate::station_preferences::music_source::MusicSource::Ask
         });
+        let personal_music = metadata.speaker.as_ref().map(|s| &s.music);
+        let source = match personal_music.and_then(|p| p.source) {
+            Some(crate::station_preferences::music_source::MusicSource::Generated) => {
+                if let Some(p) = personal_music.filter(|p| !p.radio_style.is_empty()) {
+                    state.insert("favorite_radio_style".into(), (
+                        "Предпочтение распознанного слушателя для AI-радио".into(), p.radio_style.clone(),
+                    ));
+                }
+                "generated_radio"
+            }
+            Some(personal) => personal.as_str(),
+            None => source.as_str(),
+        };
         state.insert("default_music_source".into(), (
             "Источник для новой неоднозначной просьбы о музыке на этой колонке".into(),
-            source.as_str().into(),
+            source.into(),
         ));
         if let Some(feedback) = &self.feedback {
             feedback.timing("Подготовка контекста", context_started.elapsed()).await;
@@ -682,7 +709,7 @@ impl Request {
             .run_turn(
                 turn,
                 state_prompt,
-                source.as_str(),
+                source,
                 &executor,
                 &parts,
                 self.feedback.as_ref(),

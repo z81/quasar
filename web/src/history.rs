@@ -96,7 +96,7 @@ fn HistoryRow(state: ControlState, entry: Entry) -> Element {
                 div { class: "entry-meta", span { "{entry.label}" } span { "·" } span { "{station}" } span { "·" } time { datetime: "{entry.created_at}", "{entry.time()}" } }
                 if let Some(error) = &entry.error { p { class: "entry-error", "{error}" } }
                 if let Some(response) = &entry.response {
-                    if !response.trim().is_empty() { div { class: "alice-answer", span { class: "answer-label", Icon { name: "spark", size: 13 } "АЛИСА" } p { "{response}" } } }
+                    if !response.trim().is_empty() { crate::pronunciations::Answer { state, text: response.clone() } }
                 }
                 if !entry.timings.is_empty() {
                     details {

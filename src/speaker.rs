@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 use crate::storage::Storage;
 
+use crate::station_preferences::music_source::MusicSource;
+
 const KEY: &str = "speaker_profiles:v1";
 const MODEL: &str = "speechbrain-ecapa-0f99f2d0";
 const DIMENSIONS: usize = 192;
@@ -27,8 +29,26 @@ struct Profile {
     id: String,
     name: String,
     preferences: String,
+    #[serde(default)]
+    music: MusicPreference,
     model: String,
     embeddings: Vec<Vec<f32>>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct MusicPreference {
+    pub source: Option<MusicSource>,
+    pub radio_style: String,
+}
+
+impl MusicPreference {
+    fn validated(mut self) -> Result<Self> {
+        self.radio_style = self.radio_style.trim().to_owned();
+        ensure!(self.radio_style.chars().count() <= 400 && !self.radio_style.chars().any(char::is_control),
+            "Опишите стиль радио одной строкой до 400 символов");
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -36,6 +56,7 @@ pub struct Identity {
     pub id: String,
     pub name: String,
     pub preferences: String,
+    pub(crate) music: MusicPreference,
 }
 
 impl Profile {
@@ -44,6 +65,7 @@ impl Profile {
             id: self.id.clone(),
             name: self.name.clone(),
             preferences: self.preferences.clone(),
+            music: self.music.clone(),
         }
     }
 }
@@ -59,6 +81,7 @@ struct Enrollment {
     device: String,
     name: String,
     preferences: String,
+    music: MusicPreference,
     expires: Instant,
     embeddings: Vec<Vec<f32>>,
     message: String,
@@ -203,7 +226,8 @@ impl SpeakerService {
         }
     }
 
-    pub async fn begin(&self, device: String, name: String, preferences: String) -> Result<()> {
+    pub(crate) async fn begin(&self, device: String, name: String, preferences: String, music: MusicPreference) -> Result<()> {
+        let music = music.validated()?;
         let (name, preferences) = validate_fields(name, preferences)?;
         let mut state = self.state.lock().await;
         expire(&mut state);
@@ -224,7 +248,7 @@ impl SpeakerService {
             "Профиль с таким именем уже есть"
         );
         let pending = Enrollment {
-            id: Uuid::new_v4().to_string(), device, name, preferences,
+            id: Uuid::new_v4().to_string(), device, name, preferences, music,
             expires: Instant::now() + Duration::from_secs(120), embeddings: Vec::new(),
             message: "Трижды обратитесь к Алисе. В каждой фразе говорите один, не меньше трёх секунд, разными словами.".into(),
         };
@@ -265,7 +289,8 @@ impl SpeakerService {
         Ok(())
     }
 
-    pub async fn update(&self, id: &str, name: String, preferences: String) -> Result<()> {
+    pub(crate) async fn update(&self, id: &str, name: String, preferences: String, music: Option<MusicPreference>) -> Result<()> {
+        let music = music.map(MusicPreference::validated).transpose()?;
         let (name, preferences) = validate_fields(name, preferences)?;
         let mut state = self.state.lock().await;
         ensure!(
@@ -284,6 +309,7 @@ impl SpeakerService {
             .ok_or_else(|| anyhow::anyhow!("Профиль не найден"))?;
         profile.name = name;
         profile.preferences = preferences;
+        if let Some(music) = music { profile.music = music; }
         self.storage
             .set_control_value(KEY, &serde_json::to_value(&document)?)
             .await?;
@@ -368,6 +394,7 @@ impl SpeakerService {
                 id: pending.id.clone(),
                 name: pending.name.clone(),
                 preferences: pending.preferences.clone(),
+                music: pending.music.clone(),
                 model: MODEL.into(),
                 embeddings: pending.embeddings.clone(),
             };

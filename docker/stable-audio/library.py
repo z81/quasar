@@ -35,6 +35,12 @@ class Library:
                 prompt TEXT NOT NULL, duration INTEGER NOT NULL, audio BLOB NOT NULL,
                 UNIQUE(station,title)
             );
+            CREATE TABLE IF NOT EXISTS recent_radio(
+                station TEXT NOT NULL, id TEXT NOT NULL, prompt TEXT NOT NULL,
+                duration INTEGER NOT NULL, audio BLOB NOT NULL,
+                aired_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                PRIMARY KEY(station,id)
+            );
             CREATE TABLE IF NOT EXISTS membership(
                 station TEXT NOT NULL, playlist TEXT NOT NULL,
                 track TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -54,7 +60,36 @@ class Library:
             by_id[row["track"]]["playlists"].append(row["playlist"])
         styles = [dict(row) for row in self.db.execute(
             "SELECT name,prompt FROM styles WHERE station=? ORDER BY name", (station,))]
-        return {"duid": station, "tracks": tracks, "styles": styles}
+        recent = [dict(row) for row in self.db.execute(
+            """SELECT r.id,r.prompt,r.duration,r.aired_at,
+                      EXISTS(SELECT 1 FROM tracks t WHERE t.id=r.id AND t.station=r.station) AS saved
+               FROM recent_radio r WHERE r.station=? ORDER BY r.rowid DESC""", (station,))]
+        return {"duid": station, "tracks": tracks, "styles": styles,
+                "recent": [dict(row, saved=bool(row["saved"])) for row in recent]}
+
+    def remember_radio(self, station, clip):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO recent_radio(station,id,prompt,duration,audio) VALUES(?,?,?,?,?)",
+                            (station, clip.id, clip.prompt, clip.duration, clip.path.read_bytes()))
+            self.db.execute("""DELETE FROM recent_radio WHERE station=? AND rowid NOT IN (
+                SELECT rowid FROM recent_radio WHERE station=? ORDER BY rowid DESC LIMIT 5)""", (station, station))
+
+    def keep_recent(self, station, track_id, current, title):
+        if track_id is not None:
+            row = self.db.execute("SELECT * FROM recent_radio WHERE station=? AND id=?", (station, track_id)).fetchone()
+        else:
+            row = self.db.execute("SELECT * FROM recent_radio WHERE station=? AND id IS NOT ? ORDER BY rowid DESC LIMIT 1",
+                                  (station, current)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Предыдущего фрагмента радио пока нет")
+        title = text(title, "Название трека") if title is not None else f"Радио · {row['aired_at'][:19].replace('T', ' ')} UTC"
+        try:
+            with self.db:
+                self.db.execute("""INSERT INTO tracks(id,station,title,prompt,duration,audio)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                    (row["id"], station, title, row["prompt"], row["duration"], row["audio"]))
+        except sqlite3.IntegrityError as err:
+            raise HTTPException(409, "Трек с таким названием уже есть") from err
 
     def save(self, station, clip, title):
         title = text(title, "Название трека")

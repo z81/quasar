@@ -159,6 +159,8 @@ pub(super) fn GeneratedForStation(state: ControlState, duid: String, status: Sig
         _ => "Сейчас звучит",
     };
     let radio = active && snapshot.mode == "radio";
+    let previous_clip = catalog.and_then(|c| c.previous_radio_clip(snapshot.current_id.as_deref()))
+        .map(|(id, saved)| (id.to_owned(), saved));
     let ready = snapshot.ready && state.can_send() && !busy;
     let stale_style = form == Some(Form::Style) && !radio;
     let show_create = form == Some(Form::Create) || !active && (form.is_none() || stale_style);
@@ -204,6 +206,14 @@ pub(super) fn GeneratedForStation(state: ControlState, duid: String, status: Sig
                                 onclick: move |_| editor.form.set(Some(Form::Save(clip_id.clone()))),
                                 Icon { name: save_icon, size: 17 }
                                 if saved { "В библиотеке" } else { "Сохранить" }
+                            }
+                        }
+                        if radio {
+                            if let Some((id, false)) = previous_clip {
+                                button { class: "qc-button", r#type: "button", disabled: busy,
+                                    onclick: move |_| perform(state, editor, json!({"action":"save_recent","track_id":id})),
+                                    Icon { name: "history", size: 16 } "Сохранить предыдущий"
+                                }
                             }
                         }
                         if radio && version().is_some() {

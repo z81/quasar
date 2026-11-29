@@ -25,6 +25,33 @@ struct AlarmVolume {
     ramp_seconds: u16,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Rule {
+    Shifts {
+        start: String,
+        work_days: u8,
+        rest_days: u8,
+    },
+    Meetings {
+        source: String,
+        entity_id: String,
+        before_minutes: u16,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct RunTrace {
+    due_at: String,
+    events: Vec<TraceEvent>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct TraceEvent {
+    at: String,
+    message: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Schedule {
     pub(crate) id: String,
@@ -36,6 +63,11 @@ pub struct Schedule {
     pub(crate) time: String,
     date: Option<String>,
     weekdays: Vec<u8>,
+    rule: Option<Rule>,
+    calendar_error: Option<String>,
+    last_run_trace: Option<RunTrace>,
+    #[serde(default)]
+    upcoming: Vec<String>,
     timezone: String,
     pub(crate) enabled: bool,
     pub(crate) next_run_at: Option<String>,
@@ -81,7 +113,29 @@ impl Schedule {
         }
     }
 
+    pub(crate) fn display_time(&self) -> String {
+        if self.time.is_empty() {
+            self.next_run_at
+                .as_deref()
+                .map(|at| time::clock(at, &self.timezone))
+                .unwrap_or_else(|| "—".into())
+        } else {
+            self.time.clone()
+        }
+    }
+
     pub(crate) fn repetition(&self) -> String {
+        match &self.rule {
+            Some(Rule::Shifts {
+                work_days,
+                rest_days,
+                ..
+            }) => return format!("Смены {work_days}/{rest_days}"),
+            Some(Rule::Meetings { before_minutes, .. }) => {
+                return format!("За {before_minutes} мин до первой встречи")
+            }
+            None => {}
+        }
         if let Some(date) = &self.date {
             return time::calendar_date(date);
         }
@@ -353,7 +407,7 @@ fn ScheduleCard(state: ControlState, duid: String, mut data: PanelData, item: Sc
                     }
                 }
             }
-            div { class: "schedule-time-row", strong { class: "schedule-time", "{item.time}" } span { "{item.repetition()}" } }
+            div { class: "schedule-time-row", strong { class: "schedule-time", "{item.display_time()}" } span { "{item.repetition()}" } }
             h3 { "{item.title}" }
             if !item.alarm() { p { class: "schedule-message", "{item.text}" } }
             if let Some(music) = &item.music {
@@ -389,10 +443,26 @@ fn ScheduleCard(state: ControlState, duid: String, mut data: PanelData, item: Sc
                     }
                 }
             }
+            if let Some(error) = &item.calendar_error {
+                p { class: "schedule-error", role: "status", "{error}" }
+            } else if item.enabled && item.next_run_at.is_none() && matches!(item.rule, Some(Rule::Meetings { .. })) {
+                p { class: "muted", "В ближайшие 16 дней звонков по календарю нет." }
+            }
+            if item.upcoming.len() > 1 {
+                details { summary { "Ближайшие звонки" }
+                    ul { for at in &item.upcoming { li { "{time::timestamp(at, &item.timezone)}" } } }
+                }
+            }
+            if let Some(trace) = &item.last_run_trace {
+                details { summary { if matches!(item.status.as_str(), "missed" | "failed") { "Почему будильник не сыграл" } else { "Что произошло при последнем запуске" } }
+                    p { "По расписанию · {time::timestamp(&trace.due_at, &item.timezone)}" }
+                    ol { for step in &trace.events { li { "{time::timestamp(&step.at, &item.timezone)} · {step.message}" } } }
+                }
+            }
             if let Some(error) = item.last_error.as_ref() { p { class: "schedule-error", role: "status", Icon { name: "alert", size: 14 } "{error}" } }
             div { class: "schedule-item-actions",
                 button { class: "text-button", disabled: busy || active, onclick: move |_| { data.editing.set(Some(edit_item.clone())); let revision=*data.editor_revision.peek()+1; data.editor_revision.set(revision); data.feedback.set(None); }, Icon { name: "edit", size: 14 } "Изменить" }
-                if item.alarm() && item.enabled && !active && !item.weekdays.is_empty() && item.snoozed_until.is_none() {
+                if item.alarm() && item.enabled && !active && (!item.weekdays.is_empty() || item.rule.is_some()) && item.snoozed_until.is_none() {
                     if let Some(at) = item.next_run_at.clone() {
                         button { class: "text-button", disabled: busy, onclick: move |_| mutate(state,skip_duid.clone(),data,"POST",format!("/{}/skip",api::encoded(&skip_id)),Some(serde_json::json!({"expected_at":at})),false), "Пропустить ближайший" }
                     }

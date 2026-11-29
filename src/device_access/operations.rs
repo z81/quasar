@@ -37,6 +37,16 @@ pub(crate) async fn authorize(
     headers: &HeaderMap,
     mutation: bool,
 ) -> Result<(), Response> {
+    authorized_station(api, auth, duid, headers, mutation).await.map(|_| ())
+}
+
+pub(crate) async fn authorized_station(
+    api: &ApiState,
+    auth: &AuthManager,
+    duid: &str,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<crate::stations::StationSummary, Response> {
     if mutation {
         crate::auth::require_device_access(auth, headers).await?;
     } else {
@@ -47,10 +57,8 @@ pub(crate) async fn authorize(
         .list()
         .await
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "Хранилище недоступно"))?;
-    if !stations.iter().any(|station| station.duid == duid) {
-        return Err(error(StatusCode::NOT_FOUND, "Колонка не найдена"));
-    }
-    Ok(())
+    stations.into_iter().find(|station| station.duid == duid)
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "Колонка не найдена"))
 }
 
 pub(crate) async fn resolve(
@@ -67,6 +75,10 @@ pub(crate) async fn resolve(
         .iter()
         .find(|station| station.duid == duid)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "Колонка не найдена"))?;
+    resolve_station(station, target)
+}
+
+pub(crate) fn resolve_station(station: &crate::stations::StationSummary, target: Option<Target>) -> Result<Target, Response> {
     let target = target.unwrap_or_else(|| Target {
         host: station.to_api_device()["ipAddress"]
             .as_str()

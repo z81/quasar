@@ -59,6 +59,49 @@ pub(super) fn validate(mut input: Input, now: DateTime<Utc>) -> Result<(Input, O
         }
         volume.validate()?;
     }
+    input.timezone = input.timezone.trim().to_owned();
+    let zone = input.timezone.parse::<Tz>().map_err(|_| {
+        ScheduleError::Invalid("Укажите часовой пояс IANA, например Europe/Moscow".into())
+    })?;
+    if let Some(rule) = &input.rule {
+        if input.kind != Kind::Alarm || input.date.is_some() || !input.weekdays.is_empty() {
+            return invalid("Укажите один вид повтора для будильника");
+        }
+        match rule {
+            super::Rule::Shifts {
+                start,
+                work_days,
+                rest_days,
+            } => {
+                parse_date(start)?;
+                if !(1..=31).contains(work_days) || !(1..=31).contains(rest_days) {
+                    return invalid("В цикле может быть от 1 до 31 рабочего и выходного дня");
+                }
+            }
+            super::Rule::Meetings {
+                source,
+                entity_id,
+                before_minutes,
+            } => {
+                if source.trim().is_empty()
+                    || source.len() > 128
+                    || entity_id.len() > 255
+                    || !entity_id.strip_prefix("calendar.").is_some_and(|v| {
+                        !v.is_empty()
+                            && v.bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    })
+                    || *before_minutes > 1440
+                {
+                    return invalid(
+                        "Выберите календарь Home Assistant и укажите от 0 до 1440 минут до встречи",
+                    );
+                }
+                input.time.clear();
+                return Ok((input, None));
+            }
+        }
+    }
     if input.time.len() != 5 {
         return invalid("Укажите время в формате ЧЧ:ММ");
     }
@@ -67,10 +110,6 @@ pub(super) fn validate(mut input: Input, now: DateTime<Utc>) -> Result<(Input, O
     if time.format("%H:%M").to_string() != input.time {
         return invalid("Укажите время в формате ЧЧ:ММ");
     }
-    input.timezone = input.timezone.trim().to_owned();
-    let zone = input.timezone.parse::<Tz>().map_err(|_| {
-        ScheduleError::Invalid("Укажите часовой пояс IANA, например Europe/Moscow".into())
-    })?;
     if input.weekdays.iter().any(|day| !(1..=7).contains(day)) {
         return invalid("Дни недели должны быть числами от 1 (понедельник) до 7 (воскресенье)");
     }
@@ -91,6 +130,7 @@ pub(super) fn validate(mut input: Input, now: DateTime<Utc>) -> Result<(Input, O
             }
         }
         (None, false) => {}
+        (None, true) if input.rule.is_some() => {}
         _ => return invalid("Укажите либо дату одного запуска, либо дни недели для повтора"),
     }
     let next = if input.enabled {
@@ -123,9 +163,7 @@ pub(crate) fn validate_music(music: &mut ScheduleMusic) -> Result<()> {
         || music.title.chars().count() > 512
         || music.title.chars().any(char::is_control)
     {
-        return invalid(
-            "Название трека должно содержать от 1 до 512 символов без переносов строк",
-        );
+        return invalid("Название трека должно содержать от 1 до 512 символов без переносов строк");
     }
     Ok(())
 }
@@ -142,16 +180,36 @@ pub(super) fn next(input: &Input, after: DateTime<Utc>) -> Result<Option<String>
             .filter(|at| *at > after)
             .map(stamp));
     }
-    let today = after.with_timezone(&zone).date_naive();
+    let mut today = after.with_timezone(&zone).date_naive();
+    let shifts = if let Some(super::Rule::Shifts {
+        start,
+        work_days,
+        rest_days,
+    }) = &input.rule
+    {
+        let start = parse_date(start)?;
+        today = today.max(start);
+        Some((
+            start,
+            i64::from(*work_days),
+            i64::from(*work_days) + i64::from(*rest_days),
+        ))
+    } else {
+        None
+    };
     // Includes the next same weekday after a DST gap; no minute-by-minute scans.
-    for offset in 0..=14 {
+    for offset in 0..=shifts.map_or(14, |(_, _, length)| 2 * length) {
         let date = today
             .checked_add_signed(Duration::days(offset))
             .ok_or(ScheduleError::Unavailable)?;
-        if input
-            .weekdays
-            .contains(&(date.weekday().number_from_monday() as u8))
-        {
+        if shifts.map_or_else(
+            || {
+                input
+                    .weekdays
+                    .contains(&(date.weekday().number_from_monday() as u8))
+            },
+            |(start, work, cycle)| (date - start).num_days() % cycle < work,
+        ) {
             if let Some(at) = resolve(zone, date, time).filter(|at| *at > after) {
                 return Ok(Some(stamp(at)));
             }

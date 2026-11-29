@@ -154,6 +154,12 @@ impl OpenRouter {
             .context("chat completions request failed")
     }
 
+    /// The production Qwen parameters are shared by station speech and its control-panel preview.
+    pub(crate) async fn local_speech(&self, model: &str, voice: &str, text: &str) -> Result<impl futures_util::Stream<Item = Result<bytes::Bytes>>> {
+        // Qwen's default 0.9 can substitute consonants in short Russian replies.
+        self.speech_stream(model, voice, &None, 1.0, TtsFormat::Pcm, text, Some(0.65)).await
+    }
+
     /// Streams synthesized speech: raw signed 16-bit little-endian mono PCM, or MP3
     pub async fn speech_stream(
         &self,

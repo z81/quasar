@@ -2027,6 +2027,7 @@ dependencies = [
  "js-sys",
  "serde",
  "serde_json",
+ "unicode-segmentation",
  "web-sys",
 ]
 

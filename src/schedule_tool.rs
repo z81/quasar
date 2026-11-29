@@ -12,7 +12,8 @@ use crate::remote::RemoteServers;
 use crate::schedules::{Input, Kind, Scheduler};
 
 const EDITABLE: &[&str] = &[
-    "kind", "title", "text", "music", "volume", "time", "date", "weekdays", "timezone", "enabled",
+    "kind", "title", "text", "music", "volume", "time", "date", "weekdays", "rule", "timezone",
+    "enabled",
 ];
 
 pub fn definitions() -> HashMap<String, FunctionDefinition> {
@@ -29,9 +30,14 @@ pub fn definitions() -> HashMap<String, FunctionDefinition> {
             "start":{"type":"integer","minimum":0,"maximum":100},"target":{"type":"integer","minimum":0,"maximum":100},
             "ramp_seconds":{"type":"integer","minimum":0,"maximum":300}
         },"required":["start","target","ramp_seconds"],"additionalProperties":false},
-        "time":{"type":"string","description":"Local HH:MM; omit only when after_minutes is provided"},
+        "time":{"type":"string","description":"Local HH:MM; omit for relative requests or meeting rules"},
         "date":{"type":["string","null"],"description":"Local YYYY-MM-DD for a one-shot event; null for repeating weekdays"},
         "weekdays":{"type":"array","items":{"type":"integer","minimum":1,"maximum":7},"uniqueItems":true,"description":"Monday=1 through Sunday=7. Empty for a one-shot date"},
+        "rule":{"description":"For an alarm only. Omit date and weekdays with a rule. The shift start is the first working day. For meetings call list_alarm_calendars first; omit time. The alarm runs before the first timed meeting on each local day.","oneOf":[
+            {"type":"null"},
+            {"type":"object","properties":{"kind":{"const":"shifts"},"start":{"type":"string","format":"date"},"work_days":{"type":"integer","minimum":1,"maximum":31},"rest_days":{"type":"integer","minimum":1,"maximum":31}},"required":["kind","start","work_days","rest_days"],"additionalProperties":false},
+            {"type":"object","properties":{"kind":{"const":"meetings"},"source":{"type":"string"},"entity_id":{"type":"string"},"before_minutes":{"type":"integer","minimum":0,"maximum":1440}},"required":["kind","source","entity_id","before_minutes"],"additionalProperties":false}
+        ]},
         "timezone":{"type":"string","description":"Explicit IANA timezone, otherwise the station timezone"},
         "enabled":{"type":"boolean"},
         "after_minutes":{"type":"integer","minimum":1,"maximum":525600,"description":"For a one-shot reminder/alarm relative to now. Do not also pass time/date/weekdays. Rounded UP to the next minute, exact next_run_at is returned"}
@@ -44,8 +50,9 @@ pub fn definitions() -> HashMap<String, FunctionDefinition> {
             arguments_json_schema: Some(schema),
         });
     };
+    add("list_alarm_calendars", "List Home Assistant calendars visible to Assist. Use the exact source and entity_id for an alarm before the first meeting.", json!({"type":"object","properties":{},"additionalProperties":false}));
     add("search_schedule_music", "Search Spotify tracks for this station's alarm or reminder without playing them. Use the matching track's uri and name for music.track_id and music.title. If several results match, ask which one to use. For saved generated music use generated_music_library.", json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":200}},"required":["query"],"additionalProperties":false}));
-    add("create_schedule", "Create a persistent alarm or spoken reminder with optional music for this station. Exactly one calendar date OR repeating weekdays. For a relative request use after_minutes and let the server calculate the time. For a one-shot 'at seven' choose the next future occurrence using current date/time. Ask when the requested date/time is ambiguous.", json!({"type":"object","properties":fields,"required":["kind","title"],"additionalProperties":false}));
+    add("create_schedule", "Create a persistent alarm or spoken reminder with optional music for this station. Choose one date, recurring weekdays, or an advanced rule. For a relative request use after_minutes and let the server calculate the time. For a one-shot 'at seven' choose the next future occurrence using current date/time. Ask when the requested date/time is ambiguous.", json!({"type":"object","properties":fields,"required":["kind","title"],"additionalProperties":false}));
     let mut edit_fields = fields.as_object().unwrap().clone();
     edit_fields.insert("id".to_owned(), json!({"type":"string"}));
     add("update_schedule", "Change an existing schedule. First use list_schedules to obtain its exact id. Only supplied fields change; when changing between a date and recurrence also clear the other field. Active alarms must be stopped first.", json!({"type":"object","properties":edit_fields,"required":["id"],"additionalProperties":false}));
@@ -64,6 +71,7 @@ pub fn handles(name: &str) -> bool {
             | "search_schedule_music"
             | "update_schedule"
             | "list_schedules"
+            | "list_alarm_calendars"
             | "delete_schedule"
             | "stop_alarm"
             | "snooze_alarm"
@@ -149,7 +157,7 @@ async fn execute(
                 .map(|key| ((*key).to_owned(), stored[*key].clone()))
                 .collect();
             if args.contains_key("after_minutes") {
-                for key in ["date", "time", "weekdays"] {
+                for key in ["date", "time", "weekdays", "rule"] {
                     fields.remove(key);
                 }
             }
@@ -162,6 +170,10 @@ async fn execute(
                 "Колонка не поддерживает нативные будильники"
             );
             Ok(json!(service.update(duid, &id, input).await?))
+        }
+        "list_alarm_calendars" => {
+            ensure!(args.is_empty(), "Неизвестный аргумент");
+            Ok(json!(service.calendars(duid).await?))
         }
         "list_schedules" => {
             ensure!(args.is_empty(), "У list_schedules нет аргументов");
@@ -242,7 +254,8 @@ fn input(mut args: Map<String, Value>, registry: &ConnectionRegistry, duid: &str
         ensure!(
             !args.contains_key("time")
                 && !args.contains_key("date")
-                && !args.contains_key("weekdays"),
+                && !args.contains_key("weekdays")
+                && !args.contains_key("rule"),
             "Для after_minutes не передавай дату, время или дни недели"
         );
         let zone: chrono_tz::Tz = args["timezone"]

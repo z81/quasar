@@ -20,6 +20,8 @@ pub fn router() -> Router<Arc<ApiState>> {
     Router::new()
         .route("/devices/{duid}/schedules", get(list).post(create))
         .route("/devices/{duid}/schedules/preview", post(preview))
+        .route("/devices/{duid}/schedules/calendars", get(calendars))
+        .route("/devices/{duid}/schedules/upcoming", post(upcoming))
         .route(
             "/devices/{duid}/schedules/{id}",
             put(update).patch(set_enabled).delete(delete),
@@ -63,6 +65,24 @@ async fn list(State(state): State<Arc<ApiState>>, Path(duid): Path<String>) -> R
             "native_alarm_supported": state.registry.alarm_support(&duid),
         }))
         .into_response(),
+        Err(cause) => schedule_error(cause),
+    }
+}
+
+async fn calendars(State(state): State<Arc<ApiState>>, Path(duid): Path<String>) -> Response {
+    match state.schedules.calendars(&duid).await {
+        Ok(items) => Json(items).into_response(),
+        Err(cause) => schedule_error(cause),
+    }
+}
+
+async fn upcoming(
+    State(state): State<Arc<ApiState>>,
+    Path(duid): Path<String>,
+    Json(input): Json<Input>,
+) -> Response {
+    match state.schedules.preview_times(&duid, input).await {
+        Ok(times) => Json(times).into_response(),
         Err(cause) => schedule_error(cause),
     }
 }

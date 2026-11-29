@@ -66,6 +66,7 @@ pub struct UniproxyContext {
     pub whisper_tts: Option<crate::openrouter::OpenRouter>,
     /// Local OpenAI-compatible normal TTS (LOCAL_TTS_URL)
     pub local_tts: Option<crate::openrouter::OpenRouter>,
+    pub(crate) pronunciations: Arc<crate::tts_library::pronunciation::Dictionary>,
     pub recent_voices: Arc<crate::tts_library::RecentVoices>,
     /// Local VoiceDesign TTS for free-text styles (DESIGN_TTS_URL)
     pub design_tts: Option<crate::openrouter::OpenRouter>,

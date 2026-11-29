@@ -1,4 +1,6 @@
 //! Display names refer to voices registered on a particular Qwen Base server.
+pub(crate) mod pronunciation;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     api::ApiState,
     auth::AuthManager,
-    config::{TtsFormat, TtsProvider},
+    config::TtsProvider,
     openrouter::OpenRouter,
     server_settings::Patch,
 };
@@ -42,6 +44,7 @@ impl RecentVoices {
 pub fn router(auth: Arc<AuthManager>) -> Router<Arc<ApiState>> {
     Router::new()
         .route("/settings/tts-library", get(list).post(action))
+        .route("/settings/pronunciations", get(pronunciation::list).post(pronunciation::action))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::from_fn_with_state(
             auth,
@@ -205,7 +208,7 @@ async fn action(State(state): State<Arc<ApiState>>, Json(request): Json<Request>
                 ),
             }
         }
-        Operation::Preview => match preview(base, &ctx.config.local_tts_model, &id).await {
+        Operation::Preview => match preview(base, &ctx.config.local_tts_model, &id, SAMPLE).await {
             Ok(audio) => {
                 Json(json!({"audio":format!("data:audio/wav;base64,{}", STANDARD.encode(audio))}))
                     .into_response()
@@ -242,9 +245,9 @@ async fn action(State(state): State<Arc<ApiState>>, Json(request): Json<Request>
     }
 }
 
-async fn preview(base: &OpenRouter, model: &str, id: &str) -> anyhow::Result<Vec<u8>> {
+async fn preview(base: &OpenRouter, model: &str, id: &str, text: &str) -> anyhow::Result<Vec<u8>> {
     let mut stream = base
-        .speech_stream(model, id, &None, 1., TtsFormat::Pcm, SAMPLE, None)
+        .local_speech(model, id, text)
         .await?;
     let mut pcm = Vec::new();
     while let Some(chunk) = stream.try_next().await? {

@@ -2,6 +2,8 @@
 //! command is queued, and ambiguous reminder deliveries are never replayed.
 
 mod audio;
+mod calendar;
+pub use calendar::CalendarChoice;
 mod engine;
 mod model;
 mod time;
@@ -23,7 +25,7 @@ use model::{Cleanup, Document, Entry};
 use time::{parse_stamp, stamp, validate};
 
 pub use model::{
-    AlarmVolume, CreateTimer, Input, Kind, MusicSource, Result, Schedule, ScheduleError,
+    AlarmVolume, CreateTimer, Input, Kind, MusicSource, Result, Rule, Schedule, ScheduleError,
     ScheduleMusic,
 };
 pub(crate) use time::validate_music;
@@ -36,6 +38,12 @@ const PENDING_STOP: &str = "Остановка сигнала ожидает п�
 #[async_trait]
 pub trait Delivery: Send + Sync {
     fn connected(&self, duid: &str) -> bool;
+    async fn calendars(&self) -> anyhow::Result<Vec<CalendarChoice>>;
+    async fn meetings(
+        &self,
+        source: &str,
+        entity_id: &str,
+    ) -> anyhow::Result<Vec<chrono::DateTime<Utc>>>;
     async fn deliver(&self, item: &Schedule, run_id: &str) -> anyhow::Result<()>;
     /// Native stops affect the shared alarm channel. Music stops address one occurrence.
     async fn stop(
@@ -57,6 +65,7 @@ pub struct Scheduler {
     audio_starts: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
     volume_owners: Mutex<std::collections::HashMap<String, String>>,
     started: AtomicBool,
+    calendars_ready: AtomicBool,
 }
 
 impl Scheduler {
@@ -72,6 +81,7 @@ impl Scheduler {
             volume_owners: Default::default(),
             audio_starts: Default::default(),
             started: AtomicBool::new(false),
+            calendars_ready: AtomicBool::new(false),
         });
         if service.storage.is_persistent() {
             let value = serde_json::to_value(Document::default()).map_err(unavailable)?;
@@ -89,6 +99,18 @@ impl Scheduler {
         if self.started.swap(true, Ordering::SeqCst) || !self.storage.is_persistent() {
             return;
         }
+        let calendars = self.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                match calendars.refresh_calendars().await {
+                    Ok(()) => calendars.calendars_ready.store(true, Ordering::Release),
+                    Err(err) => tracing::warn!("calendar sync: {err}"),
+                }
+            }
+        });
         let service = self.clone();
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -118,8 +140,13 @@ impl Scheduler {
             .entries
             .into_iter()
             .filter(|entry| entry.schedule.duid == duid)
-            .map(|entry| entry.schedule)
-            .collect();
+            .map(|mut entry| {
+                if entry.schedule.kind != Kind::Timer {
+                    entry.schedule.upcoming = entry.upcoming()?;
+                }
+                Ok(entry.schedule)
+            })
+            .collect::<Result<Vec<_>>>()?;
         items.sort_by_cached_key(|item| {
             (
                 item.next_run_at.is_none(),
@@ -135,7 +162,7 @@ impl Scheduler {
     pub async fn create(&self, duid: &str, input: Input) -> Result<Schedule> {
         self.require_station(duid).await?;
         let now = Utc::now();
-        let (input, next) = validate(input, now)?;
+        let (input, next, meetings) = self.prepare(input, now).await?;
         let id = Uuid::new_v4().to_string();
         self.change(|doc| {
             ensure_capacity(doc, duid)?;
@@ -147,6 +174,7 @@ impl Scheduler {
                 text: input.text.clone(),
                 music: input.music.clone(),
                 volume: input.volume,
+                rule: input.rule.clone(),
                 time: input.time.clone(),
                 date: input.date.clone(),
                 weekdays: input.weekdays.clone(),
@@ -154,6 +182,9 @@ impl Scheduler {
                 enabled: input.enabled,
                 next_run_at: next.clone(),
                 last_run_at: None,
+                last_run_trace: None,
+                calendar_error: None,
+                upcoming: vec![],
                 status: if input.enabled {
                     "scheduled"
                 } else {
@@ -173,6 +204,8 @@ impl Scheduler {
             doc.entries.push(Entry {
                 schedule: schedule.clone(),
                 regular_next_at: next.clone(),
+                meetings: meetings.clone(),
+                consumed_meeting_days: vec![],
                 claim: None,
             });
             Ok(schedule)
@@ -183,18 +216,20 @@ impl Scheduler {
     pub async fn update(&self, duid: &str, id: &str, input: Input) -> Result<Schedule> {
         self.require_station(duid).await?;
         let now = Utc::now();
-        let (input, next) = validate(input, now)?;
+        let (input, next, meetings) = self.prepare(input, now).await?;
         self.change(|doc| {
             let entry = find_mut(doc, duid, id)?;
             calendar(entry)?;
             editable(entry)?;
             let item = &mut entry.schedule;
-            let calendar_changed = item.kind != input.kind
+            let calendar_changed = item.rule != input.rule
+                || item.kind != input.kind
                 || item.time != input.time
                 || item.date != input.date
                 || item.weekdays != input.weekdays
                 || item.timezone != input.timezone
                 || item.enabled != input.enabled;
+            item.rule = input.rule.clone();
             item.kind = input.kind;
             item.title = input.title.clone();
             item.text = input.text.clone();
@@ -207,6 +242,9 @@ impl Scheduler {
             item.enabled = input.enabled;
             item.updated_at = stamp(now);
             if calendar_changed {
+                entry.meetings = meetings.clone();
+                entry.consumed_meeting_days.clear();
+                item.calendar_error = None;
                 item.snoozed_until = None;
                 item.status = if input.enabled {
                     "scheduled"
@@ -225,6 +263,27 @@ impl Scheduler {
 
     pub async fn set_enabled(&self, duid: &str, id: &str, enabled: bool) -> Result<Schedule> {
         self.require_station(duid).await?;
+        let window = if enabled {
+            let (_, mut doc) = self.read().await?;
+            let entry = find_mut(&mut doc, duid, id)?;
+            if !entry.schedule.enabled {
+                if let Some(Rule::Meetings {
+                    source, entity_id, ..
+                }) = &entry.schedule.rule
+                {
+                    Some((
+                        entry.schedule.rule.clone(),
+                        self.calendar_window(source, entity_id).await?,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.change(|doc| {
             let entry = find_mut(doc, duid, id)?;
             calendar(entry)?;
@@ -235,6 +294,27 @@ impl Scheduler {
             let mut input = entry.schedule.input();
             input.enabled = enabled;
             let (_, next) = validate(input, Utc::now())?;
+            let next = match (&entry.schedule.rule, enabled) {
+                (Some(Rule::Meetings { before_minutes, .. }), true) => {
+                    let (_, starts) = window
+                        .as_ref()
+                        .filter(|(rule, _)| *rule == entry.schedule.rule)
+                        .ok_or_else(|| {
+                            ScheduleError::Conflict(
+                                "Расписание изменилось. Включите ещё раз".into(),
+                            )
+                        })?;
+                    entry.meetings = calendar::meeting_times(
+                        &entry.schedule.timezone,
+                        *before_minutes,
+                        starts,
+                        &entry.consumed_meeting_days,
+                    )?;
+                    entry.schedule.calendar_error = None;
+                    entry.next_regular(Utc::now())?
+                }
+                _ => next,
+            };
             entry.schedule.enabled = enabled;
             entry.schedule.snoozed_until = None;
             entry.schedule.status = if enabled { "scheduled" } else { "disabled" }.into();
@@ -256,7 +336,8 @@ impl Scheduler {
             let now = Utc::now();
             if item.kind != Kind::Alarm
                 || !item.enabled
-                || item.weekdays.is_empty()
+                || item.calendar_error.is_some()
+                || (item.weekdays.is_empty() && item.rule.is_none())
                 || item.snoozed_until.is_some()
                 || entry.regular_next_at.as_deref() != Some(expected_at)
             {
@@ -270,7 +351,8 @@ impl Scheduler {
                     "Время этого звонка уже наступило".into(),
                 ));
             }
-            entry.regular_next_at = time::next(&item.input(), occurrence)?;
+            entry.consume_meeting(occurrence)?;
+            entry.regular_next_at = entry.next_regular(occurrence)?;
             entry.schedule.updated_at = stamp(now);
             entry.refresh_next();
             Ok(entry.schedule.clone())
@@ -390,6 +472,9 @@ impl Scheduler {
                     && entry.schedule.active_music.is_none()
             }) {
                 if playing {
+                    if let Some(trace) = &mut entry.schedule.last_run_trace {
+                        trace.note("Колонка подтвердила штатный звонок");
+                    }
                     entry.schedule.status = "ringing".into();
                     entry.schedule.last_error = None;
                 } else if entry.schedule.status == "ringing" {

@@ -14,6 +14,7 @@ mod automations;
 mod maintenance;
 mod packages;
 mod system_sounds;
+mod spoken;
 mod spotify_auth;
 mod config;
 mod connections;
@@ -21,6 +22,7 @@ mod control;
 mod control_ui;
 mod directives;
 mod display;
+mod display_widgets;
 mod dnd;
 mod dnd_api;
 mod device_access;
@@ -122,6 +124,7 @@ async fn main() -> Result<()> {
     let (config, settings_revision) = server_settings::initial_config(&storage, &environment).await?;
     let weather = Arc::new(weather::WeatherService::new(storage.clone())?);
     let registry = ConnectionRegistry::default();
+    registry.widgets.load(&storage).await?;
     for station in storage.list().await? {
         registry.set_timezone(&station.duid, station.timezone.as_deref());
     }
@@ -137,7 +140,8 @@ async fn main() -> Result<()> {
     let speakers = speaker::SpeakerService::load(storage.clone()).await?;
     let whisper = Arc::new(whisper::WhisperService::new(storage.clone()));
     let dnd = dnd::DndService::load(storage.clone(), registry.clone()).await?;
-    let runtime = runtime::Runtime::new(config, weather.clone(), schedules.clone(), speakers, whisper).await?;
+    let pronunciations = tts_library::pronunciation::Dictionary::load(storage.clone()).await?;
+    let runtime = runtime::Runtime::new(config, weather.clone(), schedules.clone(), speakers, whisper, pronunciations).await?;
     delivery.runtime.set(Arc::downgrade(&runtime)).expect("schedule delivery initialized once");
     let settings = server_settings::ServerSettings::new(
         storage.clone(), environment, runtime.clone(), bootstrap.port, bootstrap.api_port, settings_revision,

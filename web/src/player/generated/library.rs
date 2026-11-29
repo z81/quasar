@@ -21,10 +21,28 @@ pub(super) struct Style {
     pub(super) prompt: String,
 }
 
+#[derive(Clone, Deserialize, PartialEq)]
+struct RecentClip {
+    id: String,
+    prompt: String,
+    duration: u32,
+    aired_at: String,
+    saved: bool,
+}
+
 #[derive(Clone, Default, Deserialize, PartialEq)]
 pub(crate) struct Collection {
     pub(crate) tracks: Vec<Track>,
     pub(super) styles: Vec<Style>,
+    #[serde(default)]
+    recent: Vec<RecentClip>,
+}
+
+impl Collection {
+    pub(super) fn previous_radio_clip(&self, current: Option<&str>) -> Option<(&str, bool)> {
+        self.recent.iter().find(|clip| Some(clip.id.as_str()) != current)
+            .map(|clip| (clip.id.as_str(), clip.saved))
+    }
 }
 
 pub(crate) async fn load(state: ControlState, duid: &str) -> Result<Collection, String> {
@@ -71,6 +89,16 @@ pub(super) fn Library(state: ControlState, editor: Editor, collection: Collectio
                     }
                 }
             }
+            if !collection.recent.is_empty() {
+                details { class: "gm-dashboard",
+                    summary { class: "qc-button", Icon { name: "history", size: 16 } "Недавно в AI-радио" }
+                    ul { class: "gm-library-list",
+                        for clip in collection.recent {
+                            RecentRow { key: "{clip.id}", state, editor, clip }
+                        }
+                    }
+                }
+            }
             if collection.tracks.is_empty() {
                 p { class: "gm-library-empty", "Пока нет сохранённых треков." }
             } else {
@@ -80,6 +108,28 @@ pub(super) fn Library(state: ControlState, editor: Editor, collection: Collectio
                         TrackRow { key: "{track.id}", state, editor, track, playlists: playlists.clone() }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn RecentRow(state: ControlState, editor: Editor, clip: RecentClip) -> Element {
+    let clock = js_sys::Date::new(&clip.aired_at.as_str().into());
+    let when = format!("{:02}:{:02}", clock.get_hours(), clock.get_minutes());
+    let label = if clip.saved { "Фрагмент сохранён".to_owned() } else { format!("Сохранить фрагмент {when}") };
+    let icon = if clip.saved { "check" } else { "plus" };
+    rsx! {
+        li { class: "gm-library-track",
+            span { class: "gm-library-time", "{when}" }
+            span { class: "gm-library-name", title: clip.prompt.clone(), "{clip.prompt}" }
+            span { class: "gm-library-time", "{clip.duration} с" }
+            button { class: "qc-quiet gm-library-icon", r#type: "button",
+                aria_label: label,
+                title: if clip.saved { "Сохранено" } else { "Сохранить в библиотеку" },
+                disabled: clip.saved || (editor.busy)(),
+                onclick: move |_| perform(state,editor,json!({"action":"save_recent","track_id":clip.id})),
+                Icon { name: icon, size: 18 }
             }
         }
     }

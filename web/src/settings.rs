@@ -24,6 +24,7 @@ pub fn Settings(state: ControlState, #[props(default)] station: bool) -> Element
             crate::server_settings::ServerSettings { state }
         } else if tab() == "tts" {
             tts_library::VoiceLibrary { state }
+            crate::pronunciations::Settings { state }
         } else if tab() == "voices" {
             crate::speaker_profiles::SpeakerProfiles { state }
         } else if device.is_none() {

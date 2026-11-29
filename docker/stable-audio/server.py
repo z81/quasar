@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import secrets
+import sqlite3
 import time
 import threading
 from collections import deque
@@ -16,6 +17,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
+from spoken import FUNCTIONS as SPOKEN_FUNCTIONS, Spoken
 from engine import Engine
 from library import Clip, Library, text
 from radio import render_section
@@ -64,6 +66,8 @@ class Session:
     error: str | None = None
     revision: int = 0
     listener: str | None = None
+    spoken_id: str | None = None
+    chapter_end: float | None = None
     stopped: threading.Event = field(default_factory=threading.Event)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     commands: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -86,6 +90,7 @@ class Bridge:
         self.sessions = {}
         self.commands = {}
         self.library = Library(DATA)
+        self.spoken = Spoken(DATA)
         self.library_revisions = {}
         self.engine = Engine(DATA)
         self.ready = False
@@ -105,7 +110,7 @@ class Bridge:
 
     def status(self, duid):
         session = self.sessions.get(duid)
-        result = session.status() if session else {"duid": duid, "state": "idle"}
+        result = session.status() if session and not session.spoken_id else {"duid": duid, "state": "idle"}
         model_name = {"small-music": "Small Music", "medium": "Medium"}.get(self.engine.model_name, self.engine.model_name)
         return {**result, "configured": True, "ready": self.ready, "model": f"Stable Audio 3 {model_name}",
                 "library_version": self.library_revisions.get(duid, 0),
@@ -128,11 +133,21 @@ class Bridge:
             session.revision += 1
             session.state = "buffering"
             url = f"{PUBLIC}/{session.id}.mp3?v={session.revision}"
-            await self.push(session, "audio_play", {
-                "background_mode": "Ducking", "callbacks": {}, "screen_type": "Music",
-                "stream": {"format": "MP3", "id": session.stream_id, "type": "Track", "url": url,
-                           "title": session.prompt, "subtitle": "Stable Audio"},
-            })
+            try:
+                await self.push(session, "audio_play", {
+                    "background_mode": "Ducking", "callbacks": {}, "screen_type": "Music",
+                    "stream": {"format": "MP3", "id": session.stream_id, "type": "Track", "url": url,
+                               "title": session.prompt, "subtitle": "Книги и подкасты" if session.spoken_id else "Stable Audio"},
+                })
+            except (httpx.HTTPError, RuntimeError) as error:
+                if not session.spoken_id:
+                    raise
+                session.state = "paused"
+                session.error = "Колонка не подтвердила начало воспроизведения"
+                self.spoken.bookmark(session)
+                raise HTTPException(502, session.error) from error
+            if session.spoken_id:
+                session.error = None
 
     async def start(self, duid, arguments, radio):
         prompt = arguments.get("prompt")
@@ -252,6 +267,9 @@ class Bridge:
     async def stop(self, session):
         async with session.commands:
             previous = session.state
+            if session.spoken_id:
+                self.spoken.bookmark(session)
+                session.chapter_end = None
             session.state = "stopped"
             session.stopped.set()
             session.revision += 1
@@ -300,6 +318,13 @@ class Bridge:
                 session.section = section
             if not repeating:
                 session.current = session.queue.popleft()
+                if session.radio:
+                    try:
+                        self.library.remember_radio(session.duid, session.current)
+                    except (OSError, sqlite3.Error):
+                        log.warning("Could not retain the latest radio fragment", exc_info=True)
+                    else:
+                        self.library_revisions[session.duid] = self.library_revisions.get(session.duid, 0) + 1
                 if previous:
                     previous.path.unlink(missing_ok=True)
             session.offset = 0
@@ -308,6 +333,11 @@ class Bridge:
             return True
 
     async def stream(self, session, revision):
+        if session.spoken_id:
+            if revision == session.revision and session.state in ("playing", "buffering"):
+                async for chunk in self.spoken.stream(session, revision):
+                    yield chunk
+            return
         listener = secrets.token_hex(8)
         async with session.commands:
             if revision != session.revision or session.state not in ("buffering", "playing", "paused"):
@@ -356,13 +386,17 @@ async def lifespan(app):
     app.state.bridge = Bridge()
     load = asyncio.create_task(app.state.bridge.load())
     yield
+    app.state.bridge.spoken.closing.set()
     for session in app.state.bridge.sessions.values():
+        app.state.bridge.spoken.bookmark(session)
         session.state = "stopped"
         session.stopped.set()
         session.changed.set()
     tasks = [s.task for s in app.state.bridge.sessions.values() if s.task]
     await asyncio.gather(load, *tasks, return_exceptions=True)
     await app.state.bridge.client.aclose()
+    await asyncio.gather(*list(app.state.bridge.spoken.downloads.values()), return_exceptions=True)
+    app.state.bridge.spoken.db.close()
     app.state.bridge.library.db.close()
 
 
@@ -407,6 +441,7 @@ async def functions():
     track = {"type": "string", "description": "Exact saved track title or track ID from generated_music_library"}
     specs.update({
         "generated_music_library": ("List this speaker's saved tracks, playlists and radio styles. Do not cache.", {}),
+        "save_recent_radio_track": ("Save a fragment of generated radio that already played. With no arguments save the previous fragment (or last heard after stopping). For a particular fragment use its id from generated_music_library.recent. Optional title.", {"track_id": {"type":"string","description":"Optional exact recent fragment ID"}, "title": label}),
         "save_generated_track": ("Keep the current generated track under a title for later playback.", {"title": label}),
         "play_generated_track": ("Play a saved generated track on this speaker.", {"track": track}),
         "play_generated_playlist": ("Play the saved playlist's generated tracks in order.", {"playlist": label}),
@@ -417,6 +452,7 @@ async def functions():
         "delete_radio_style": ("Forget a saved radio style on explicit request.", {"name": label}),
         "change_music_radio_style": ("Change the style of the next tracks on the running radio without interrupting playback. Supply the complete revised music prompt in English.", {"prompt": prompt}),
     })
+    specs.update(SPOKEN_FUNCTIONS)
     return {name: {"description": description, "arguments": arguments, "hasResponse": True}
             for name, (description, arguments) in specs.items()}
 
@@ -441,6 +477,11 @@ async def call(request: Request):
 
 
 async def command(bridge, duid, name, arguments):
+    if name in SPOKEN_FUNCTIONS:
+        result = await bridge.spoken.command(bridge, duid, name, arguments)
+        if name == "spoken_library":
+            return result
+        return {"duid": duid, "active": result["active"]}
     if name in ("generate_music", "start_music_radio"):
         return await bridge.start(duid, arguments, name == "start_music_radio")
     session = bridge.sessions.get(duid)
@@ -474,6 +515,9 @@ async def command(bridge, duid, name, arguments):
         if arguments.get("expected_id", clip.id) != clip.id:
             raise HTTPException(409, "Трек уже сменился")
         bridge.library.save(duid, clip, arguments.get("title"))
+    elif name == "save_recent_radio_track":
+        current = session.current.id if session and session.radio and session.current and session.state in ("playing", "paused", "buffering") else None
+        bridge.library.keep_recent(duid, arguments.get("track_id"), current, arguments.get("title"))
     elif name in ("add_generated_to_playlist", "remove_generated_from_playlist"):
         bridge.library.change_playlist(duid, text(arguments.get("track"), "Трек"), arguments.get("playlist"),
                                        name == "remove_generated_from_playlist")
@@ -490,6 +534,10 @@ async def command(bridge, duid, name, arguments):
 
 
 async def transport(bridge, duid, name, session):
+    if session and session.spoken_id and name in ("pause_generated_music", "resume_generated_music"):
+        action = "pause_spoken_audio" if name == "pause_generated_music" else "resume_spoken_audio"
+        result = await bridge.spoken.command(bridge, duid, action, {"item": session.spoken_id})
+        return {"duid": duid, "active": result["active"]}
     if name == "stop_music_radio":
         if session:
             await bridge.stop(session)
@@ -515,8 +563,36 @@ async def transport(bridge, duid, name, session):
 @app.post("/state")
 async def state(request: Request):
     body = await request.json()
-    status = request.app.state.bridge.status(device(body))
-    return {"generated_music": {"description": "Stable Audio music and endless radio on this speaker", "value": status}}
+    bridge = request.app.state.bridge
+    duid = device(body)
+    status = bridge.status(duid)
+    data = {"generated_music": {"description": "Stable Audio music and endless radio on this speaker", "value": status}}
+    session = bridge.sessions.get(duid)
+    if session and session.spoken_id:
+        data["spoken_audio"] = {"description": "Book or podcast playback on this speaker",
+                                "value": {"duid": duid, "stream_id": session.stream_id, "state": session.state,
+                                          "source": "Книги и подкасты", "title": session.prompt}}
+    return data
+
+
+@app.post("/library/spoken_upload")
+async def spoken_upload(duid: str, title: str, request: Request):
+    bridge = request.app.state.bridge
+    await bridge.spoken.upload(text(duid, "Колонка", 256), text(title, "Название", 240), request)
+    return bridge.spoken.snapshot(bridge, duid)
+
+
+@app.post("/library/spoken")
+async def spoken_management(duid: str, request: Request):
+    bridge = request.app.state.bridge
+    text(duid, "Колонка", 256)
+    body = await request.json()
+    if not isinstance(body, dict) or body.get("action") not in (*SPOKEN_FUNCTIONS, "download_episode", "import_feed", "remove_item"):
+        raise HTTPException(422, "Неизвестная команда книги или подкаста")
+    if body["action"] in ("spoken_library", "import_feed"):
+        return await bridge.spoken.command(bridge, duid, body["action"], body)
+    async with bridge.commands.setdefault(duid, asyncio.Lock()):
+        return await bridge.spoken.command(bridge, duid, body["action"], body)
 
 
 @app.get("/library/{track_id}.mp3")

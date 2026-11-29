@@ -59,7 +59,7 @@ struct SavedVoice {
     style: Option<String>,
 }
 
-fn namespace(url: &str) -> String {
+pub(crate) fn namespace(url: &str) -> String {
     format!(
         "tts-library:{}:",
         hex::encode(Sha256::digest(url.as_bytes()))
@@ -80,22 +80,37 @@ async fn list(State(state): State<Arc<ApiState>>) -> Response {
         return Json(json!({"configured": false})).into_response();
     };
     let scope = namespace(url);
-    let records = match state.storage.list_control_values(&scope, i64::MAX).await {
-        Ok(records) => records,
-        Err(_) => {
-            return error(
+    let (voices, warning) = match catalog(&state.storage, &ctx, base, &scope).await {
+        Ok(items) => items,
+        Err((code, message)) => return error(code, message),
+    };
+    Json(json!({"configured":true, "scope":scope, "voices":voices, "warning":warning,
+        "active":ctx.config.tts_provider == TtsProvider::Local, "default_voice":ctx.config.local_tts_voice,
+        "revision":settings.revision})).into_response()
+}
+
+pub(crate) async fn catalog(
+    storage: &crate::storage::Storage,
+    ctx: &crate::uniproxy::UniproxyContext,
+    base: &OpenRouter,
+    scope: &str,
+) -> Result<(Vec<serde_json::Value>, Option<&'static str>), (StatusCode, &'static str)> {
+    let records = storage
+        .list_control_values(scope, i64::MAX)
+        .await
+        .map_err(|_| {
+            (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Не удалось прочитать библиотеку голосов",
             )
-        }
-    };
+        })?;
     let mut saved = BTreeMap::new();
     for record in records {
         let Ok(voice) = serde_json::from_value::<SavedVoice>(record) else {
-            return error(
+            return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Не удалось прочитать сохранённый голос",
-            );
+            ));
         };
         saved.insert(voice.id.clone(), voice);
     }
@@ -124,9 +139,7 @@ async fn list(State(state): State<Arc<ApiState>>) -> Response {
             json!({"id":v.id, "name":v.name, "style":v.style, "available":false, "recent":null}),
         );
     }
-    Json(json!({"configured":true, "scope":scope, "voices":voices, "warning":warning,
-        "active":ctx.config.tts_provider == TtsProvider::Local, "default_voice":ctx.config.local_tts_voice,
-        "revision":settings.revision})).into_response()
+    Ok((voices, warning))
 }
 
 #[derive(Deserialize)]
@@ -208,7 +221,7 @@ async fn action(State(state): State<Arc<ApiState>>, Json(request): Json<Request>
                 ),
             }
         }
-        Operation::Preview => match preview(base, &ctx.config.local_tts_model, &id, SAMPLE).await {
+        Operation::Preview => match voice_sample(base, &ctx.config.local_tts_model, &id).await {
             Ok(audio) => {
                 Json(json!({"audio":format!("data:audio/wav;base64,{}", STANDARD.encode(audio))}))
                     .into_response()
@@ -243,6 +256,14 @@ async fn action(State(state): State<Arc<ApiState>>, Json(request): Json<Request>
             ),
         },
     }
+}
+
+pub(crate) async fn voice_sample(
+    base: &OpenRouter,
+    model: &str,
+    id: &str,
+) -> anyhow::Result<Vec<u8>> {
+    preview(base, model, id, SAMPLE).await
 }
 
 async fn preview(base: &OpenRouter, model: &str, id: &str, text: &str) -> anyhow::Result<Vec<u8>> {

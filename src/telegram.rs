@@ -1,7 +1,16 @@
 //! A private Telegram controller paired from the Quasar panel by its owner or bot token holder.
+mod access;
+mod animations;
 mod bot;
 mod commands;
+mod events;
+mod favorites;
+mod home;
+mod media;
 mod music;
+mod overview;
+mod scenes;
+mod station;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -35,6 +44,7 @@ struct Settings {
     username: Option<String>,
     enabled: bool,
     chat: Option<i64>,
+    members: std::collections::BTreeMap<i64, access::Member>,
     selected: Option<String>,
     pair: Option<Pair>,
     epoch: String,
@@ -49,6 +59,7 @@ struct Pair {
 }
 
 struct Controller {
+    automations: Arc<crate::automations::AutomationState>,
     api: Arc<ApiState>,
     auth: Arc<AuthManager>,
     bot: Bot,
@@ -75,8 +86,13 @@ enum Action {
     Unlink,
 }
 
-pub fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
+pub fn router(
+    api: Arc<ApiState>,
+    auth: Arc<AuthManager>,
+    automations: Arc<crate::automations::AutomationState>,
+) -> Router {
     let state = Arc::new(Controller {
+        automations,
         api,
         auth,
         bot: Bot::new(),
@@ -227,7 +243,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
         }
     }
     let mut plain_code = None;
-    let mut set_menu = false;
+
     match change.action {
         Action::Configure => {
             let token = change.token.as_deref().unwrap_or_default().trim();
@@ -244,6 +260,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             let offset = ctx.bot.clear_queue(token).await?;
             if s.token != token {
                 s.chat = None;
+                s.members.clear();
                 s.selected = None;
             }
             s.token = token.to_owned();
@@ -252,7 +269,6 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             s.updated = Utc::now().timestamp();
             s.enabled = true;
             s.pair = None;
-            set_menu = true;
         }
         Action::Enable => {
             if s.enabled {
@@ -265,7 +281,6 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
             s.offset = ctx.bot.clear_queue(&s.token).await?;
             s.updated = Utc::now().timestamp();
             s.enabled = true;
-            set_menu = true;
         }
         Action::Disable => {
             s.enabled = false;
@@ -287,6 +302,7 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
         }
         Action::Unlink => {
             s.chat = None;
+            s.members.clear();
             s.selected = None;
             s.pair = None;
         }
@@ -295,9 +311,6 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
     ctx.store(&old, &s).await?;
     *ctx.issue.lock().unwrap() = None;
     ctx.changed.notify_one();
-    if set_menu {
-        ctx.bot.menu(&s.token).await;
-    }
     let mut view = ctx.view(&s);
     if let Some(code) = plain_code {
         view["pair_code"] = json!(code);
@@ -307,70 +320,47 @@ async fn apply(ctx: &Controller, change: Change, owner: bool) -> Result<Value, E
 }
 
 async fn poll(ctx: Arc<Controller>) {
-    // Discard commands accumulated while this server was down. A newly issued pairing code
-    // still works after restart when the owner uses it before its expiration.
+    // Recover first contacts after downtime without replaying player commands or admin decisions.
     let mut reconnect = true;
     let mut last_poll = Instant::now();
+    let mut menu_token = None;
     loop {
         let Ok((_, s)) = ctx.read().await else {
             ctx.wait(5).await;
             continue;
         };
         if !s.enabled {
+            menu_token = None;
             reconnect = false; // Enabling clears pending Telegram updates before saving.
             last_poll = Instant::now();
             ctx.wait(30).await;
             continue;
         }
-        let stale = Utc::now().timestamp() - s.updated > 6 * 86400;
-        let mut offset = if stale { 0 } else { s.offset };
-        if reconnect || last_poll.elapsed() > Duration::from_secs(90) {
-            let _edit = ctx.edits.lock().await;
-            let Ok((old, mut active)) = ctx.read().await else {
-                drop(_edit);
-                ctx.wait(5).await;
-                continue;
-            };
-            if !active.enabled || active.epoch != s.epoch {
-                continue;
-            }
-            match ctx.bot.clear_queue(&active.token).await {
-                Ok(next) => {
-                    offset = next;
-                    active.offset = next;
-                    active.updated = Utc::now().timestamp();
-                    if ctx.store(&old, &active).await.is_err() {
-                        drop(_edit);
-                        ctx.wait(2).await;
-                        continue;
-                    }
-                    reconnect = false;
-                    last_poll = Instant::now();
-                }
-                Err(e) => {
-                    drop(_edit);
-                    *ctx.issue.lock().unwrap() = Some(e.message);
-                    ctx.wait(e.retry).await;
-                    continue;
-                }
-            }
+        if menu_token.as_deref() != Some(s.token.as_str()) {
+            ctx.bot.menu(&s.token).await;
+            menu_token = Some(s.token.clone());
         }
+        let stale = Utc::now().timestamp() - s.updated > 6 * 86400;
+        let offset = if stale { 0 } else { s.offset };
+        let recovering = reconnect || last_poll.elapsed() > Duration::from_secs(90);
         let result = tokio::select! {
             _ = ctx.changed.notified() => continue,
-            result = ctx.bot.updates(&s.token, offset, false) => result,
+            result = ctx.bot.updates(&s.token, offset, if recovering { 0 } else { 25 }) => result,
         };
         match result {
             Ok(updates) => {
-                last_poll = Instant::now();
                 *ctx.issue.lock().unwrap() = None;
+                reconnect = recovering && updates.len() == 25;
                 for update in updates {
-                    if process(&ctx, &s.epoch, update).await.is_err() {
+                    if process(&ctx, &s.epoch, update, recovering).await.is_err() {
+                        reconnect = recovering;
                         *ctx.issue.lock().unwrap() =
                             Some("Не удалось сохранить состояние команды Telegram");
                         ctx.wait(2).await;
                         break;
                     }
                 }
+                last_poll = Instant::now();
             }
             Err(e) => {
                 *ctx.issue.lock().unwrap() = Some(e.message);
@@ -395,7 +385,12 @@ fn addressed<'a>(text: &'a str, username: Option<&str>) -> Option<std::borrow::C
     Some(text.into())
 }
 
-async fn process(ctx: &Controller, epoch: &str, update: Update) -> Result<(), Error> {
+async fn process(
+    ctx: &Controller,
+    epoch: &str,
+    update: Update,
+    recovering: bool,
+) -> Result<(), Error> {
     let _edit = ctx.edits.lock().await;
     let (old, mut s) = ctx.read().await?;
     if !s.enabled || s.epoch != epoch {
@@ -409,44 +404,79 @@ async fn process(ctx: &Controller, epoch: &str, update: Update) -> Result<(), Er
     // A second poller or a restart must not replay it.
     s.offset = update.update_id + 1;
     s.updated = now;
-    let input = update.input();
+    let input = update.input(recovering).filter(|i| {
+        !recovering
+            || (i.callback.is_none()
+                && s.chat.is_some_and(|owner| i.chat != owner)
+                && !s.members.contains_key(&i.chat))
+    });
     let mut command = input
         .as_ref()
         .and_then(|i| addressed(i.text, s.username.as_deref()));
-    if let Some(i) = input.as_ref() {
-        if Some(i.chat) != s.chat {
-            let code = command.as_deref().and_then(|v| v.strip_prefix("/start "));
-            let allowed = s.chat.is_none()
-                && i.callback.is_none()
-                && code.is_some_and(|code| {
-                    s.pair.as_ref().is_some_and(|p| {
-                        p.expires > now && auth::equal_hash(&p.hash, &auth::secret_hash(code))
-                    })
-                });
-            if allowed {
-                s.chat = Some(i.chat);
-                s.pair = None;
-                command = Some("/start".into());
-            } else {
-                command = None;
-            }
+    if let (Some(i), Some(text)) = (&input, &command) {
+        if s.chat.is_none()
+            && i.callback.is_none()
+            && text.strip_prefix("/start ").is_some_and(|code| {
+                s.pair.as_ref().is_some_and(|p| {
+                    p.expires > now && auth::equal_hash(&p.hash, &auth::secret_hash(code))
+                })
+            })
+        {
+            s.chat = Some(i.chat);
+            s.pair = None;
+            command = Some("/start".into());
         }
     }
+    let admission = match (&input, &command) {
+        (Some(i), Some(text)) => {
+            access::admit(&mut s, i.chat, i.display_name(), text, i.callback.is_some())
+        }
+        _ => access::Admission::Replies(vec![]),
+    };
     ctx.store(&old, &s).await?;
-    let (Some(i), Some(command)) = (input, command) else {
+    let Some(i) = input else {
         return Ok(());
     };
     if let Some(id) = i.callback {
         ctx.bot.ack(&s.token, id).await;
     }
-    let reply = commands::handle(&ctx.api, s.selected.as_deref(), &command).await;
-    if let Some(selected) = &reply.selected {
-        let claimed = Some(json!(s));
-        s.selected = Some(selected.clone());
-        ctx.store(&claimed, &s).await?;
-    }
-    if let Err(e) = ctx.bot.send(&s.token, i.chat, reply).await {
-        *ctx.issue.lock().unwrap() = Some(e.message);
+    let replies = match admission {
+        access::Admission::Replies(replies) => replies,
+        access::Admission::Command => {
+            let owner = Some(i.chat) == s.chat;
+            let selected = if owner {
+                s.selected.as_deref()
+            } else {
+                s.members.get(&i.chat).and_then(|m| m.selected.as_deref())
+            };
+            let command = command.as_deref().unwrap_or("/menu");
+            let mut reply = commands::handle(
+                &ctx.api,
+                &ctx.automations,
+                selected,
+                command,
+                ctx.bot.upload(&s.token, &i),
+            )
+            .await;
+            if owner && matches!(command, "/start" | "/help" | "/menu") {
+                reply.row(&[("Доступ пользователей", "/users")]);
+            }
+            if let Some(selected) = &reply.selected {
+                let claimed = Some(json!(s));
+                if owner {
+                    s.selected = Some(selected.clone());
+                } else if let Some(member) = s.members.get_mut(&i.chat) {
+                    member.selected = Some(selected.clone());
+                }
+                ctx.store(&claimed, &s).await?;
+            }
+            vec![(i.chat, reply)]
+        }
+    };
+    for (chat, reply) in replies {
+        if let Err(e) = ctx.bot.send(&s.token, chat, reply).await {
+            *ctx.issue.lock().unwrap() = Some(e.message);
+        }
     }
     Ok(())
 }

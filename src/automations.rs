@@ -1,7 +1,7 @@
 //! Owner-managed server scenarios and a separate, explicitly installed station alarm runtime.
 mod engine;
 mod events;
-mod model;
+pub(crate) mod model;
 mod offline;
 
 use axum::{
@@ -22,18 +22,24 @@ use tokio::sync::Mutex;
 use crate::{api::ApiState, auth::AuthManager, device_access::operations};
 use model::{Document, Run};
 
-struct AutomationState {
+struct ActiveRun {
+    id: String,
+    cancel: Arc<AtomicBool>,
+    telegram_allowed: bool,
+}
+
+pub(crate) struct AutomationState {
     api: Arc<ApiState>,
     auth: Arc<AuthManager>,
     edits: Mutex<()>,
     changed: tokio::sync::Notify,
     histories: Mutex<()>,
     event_connections: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    running: Mutex<HashMap<String, (String, Arc<AtomicBool>)>>,
+    running: Mutex<HashMap<String, ActiveRun>>,
     devices: Mutex<()>,
 }
 
-pub(crate) fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
+pub(crate) fn start(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Arc<AutomationState> {
     let state = Arc::new(AutomationState {
         api,
         auth,
@@ -45,6 +51,10 @@ pub(crate) fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
         devices: Mutex::new(()),
     });
     engine::start_scheduler(state.clone());
+    state
+}
+
+pub(crate) fn router(state: Arc<AutomationState>) -> Router {
     Router::new()
         .route("/devices/{duid}/automations", get(read).put(save))
         .route("/devices/{duid}/automations/run", post(run))
@@ -86,7 +96,7 @@ pub(crate) async fn uninstall_offline(target: &operations::Target) -> Result<(),
 }
 
 impl AutomationState {
-    async fn document(&self, duid: &str) -> Result<Document, String> {
+    pub(crate) async fn document(&self, duid: &str) -> Result<Document, String> {
         self.api
             .storage
             .get_control_value(&format!("automations:v1:{duid}"))
@@ -97,7 +107,7 @@ impl AutomationState {
             .map_err(|e| e.to_string())
             .map(Option::unwrap_or_default)
     }
-    async fn history(&self, duid: &str) -> Result<Vec<Run>, String> {
+    pub(crate) async fn history(&self, duid: &str) -> Result<Vec<Run>, String> {
         self.api
             .storage
             .get_control_value(&format!("automation-history:v1:{duid}"))
@@ -108,6 +118,47 @@ impl AutomationState {
             .map_err(|e| e.to_string())
             .map(Option::unwrap_or_default)
     }
+    pub(crate) async fn current_run(&self, duid: &str) -> Option<String> {
+        self.running
+            .lock()
+            .await
+            .get(duid)
+            .filter(|run| run.telegram_allowed)
+            .map(|run| run.id.clone())
+    }
+
+    pub(crate) async fn stop_run(&self, duid: &str, expected: Option<&str>) -> bool {
+        let running = self.running.lock().await;
+        if let Some(run) = running
+            .get(duid)
+            .filter(|run| expected.is_none_or(|id| run.id == id && run.telegram_allowed))
+        {
+            run.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn launch_from_telegram(
+        self: &Arc<Self>,
+        duid: &str,
+        document: Document,
+        id: &str,
+    ) -> Result<String, String> {
+        if !document.telegram_allowed(id) {
+            return Err("Сценарий недоступен для запуска из Telegram.".into());
+        }
+        engine::launch_document(
+            self.clone(),
+            duid.to_owned(),
+            id.to_owned(),
+            document,
+            vec![],
+        )
+        .await
+        .map(|(id, _)| id)
+    }
+
     async fn record(&self, duid: &str, run: &Run) -> Result<(), String> {
         let _guard = self.histories.lock().await;
         let mut history = self.history(duid).await?;
@@ -266,9 +317,7 @@ async fn stop(
     if let Err(r) = state.authorize(&duid, &headers, true).await {
         return r;
     }
-    if let Some((_, cancel)) = state.running.lock().await.get(&duid) {
-        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    state.stop_run(&duid, None).await;
     Json(json!({"message":"Запрошена остановка. Уже переданные колонке команды не отменяются."}))
         .into_response()
 }

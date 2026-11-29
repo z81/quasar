@@ -37,25 +37,33 @@ async fn list(
     {
         return error;
     }
-    match state
-        .api
-        .storage
-        .get_control_value(&format!("animations:{duid}"))
-        .await
-    {
-        Ok(value) => Json(value.unwrap_or_else(|| json!([]))).into_response(),
-        Err(_) => operations::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Не удалось прочитать пресеты",
-        ),
+    match saved(&state.api.storage, &duid).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => operations::error(StatusCode::SERVICE_UNAVAILABLE, message),
     }
 }
 
-#[derive(Deserialize)]
-struct Preset {
-    name: String,
-    frames: Vec<display::AnimationFrame>,
-    repeat: u8,
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct Preset {
+    pub name: String,
+    pub frames: Vec<display::AnimationFrame>,
+    pub repeat: u8,
+}
+
+pub(crate) async fn saved(
+    storage: &crate::storage::Storage,
+    duid: &str,
+) -> Result<Vec<Preset>, String> {
+    match storage
+        .get_control_value(&format!("animations:{duid}"))
+        .await
+    {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(value)) => {
+            serde_json::from_value(value).map_err(|_| "Не удалось прочитать пресеты".into())
+        }
+        Err(_) => Err("Не удалось прочитать пресеты".into()),
+    }
 }
 
 async fn save(

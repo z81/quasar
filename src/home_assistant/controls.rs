@@ -24,8 +24,8 @@ pub struct Control {
 
 #[derive(Clone, Serialize)]
 pub struct OptionValue {
-    value: String,
-    label: String,
+    pub(crate) value: String,
+    pub(crate) label: String,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +35,9 @@ pub struct Action {
     pub entity_id: String,
     pub control: String,
     pub value: Value,
+    /// Telegram exposes operational actions only. Enforce this on the registry used for the write.
+    #[serde(skip)]
+    pub(crate) operational_only: bool,
 }
 
 #[derive(Debug)]
@@ -445,6 +448,9 @@ pub fn prepare(registry: &Registry, action: &Action) -> Result<Value, ActionErro
         .ok_or(Invalid(
             "Устройство больше недоступно для Assist. Обновите список.",
         ))?;
+    if action.operational_only && entity.category.as_deref() == Some("config") {
+        return Err(Invalid("Этот параметр изменяется в настройках устройства."));
+    }
     if matches!(entity.state.as_str(), "unavailable" | "unknown") {
         return Err(Invalid(
             "Устройство недоступно или ещё не передало состояние.",

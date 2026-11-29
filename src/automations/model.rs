@@ -170,6 +170,34 @@ fn days(value: &[u8]) -> bool {
 }
 
 impl Document {
+    /// Follow every branch and nested scenario before exposing an executable action.
+    pub(crate) fn telegram_allowed(&self, id: &str) -> bool {
+        let mut pending = vec![id];
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(scenario) = self.scenarios.iter().find(|s| s.id == id && s.enabled) else {
+                return false;
+            };
+            for node in &scenario.nodes {
+                match &node.action {
+                    Action::Command { .. } => return false,
+                    Action::Scenario { scenario_id } => pending.push(scenario_id),
+                    Action::Speech { .. }
+                    | Action::Volume { .. }
+                    | Action::Delay { .. }
+                    | Action::Animation { .. }
+                    | Action::Light { .. }
+                    | Action::If { .. }
+                    | Action::Stop => {}
+                }
+            }
+        }
+        true
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.scenarios.len() > 32 || self.alarms.len() > 32 {
             return Err("Не более 32 сценариев и 32 локальных будильников".into());

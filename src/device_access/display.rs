@@ -47,7 +47,7 @@ pub(crate) fn sequence_script(frames: &[AnimationFrame], repeat: u8) -> Result<S
     timed_overlay(&values, &delays)
 }
 
-pub(super) fn script(text: &str, brightness: u8, duration_ms: u64) -> Result<String, String> {
+pub(crate) fn script(text: &str, brightness: u8, duration_ms: u64) -> Result<String, String> {
     if !text.is_ascii() || !(1..=32).contains(&text.len()) || text.trim().is_empty() {
         return Err("Надпись: от 1 до 32 символов латиницы или цифр, без пустой строки".into());
     }
@@ -79,7 +79,7 @@ pub(super) fn script(text: &str, brightness: u8, duration_ms: u64) -> Result<Str
     overlay(&frames, brightness, duration_ms)
 }
 
-pub(super) fn frame_script(
+pub(crate) fn frame_script(
     segments: &[String],
     brightness: u8,
     duration_ms: u64,
@@ -97,7 +97,7 @@ pub(super) fn frame_script(
     overlay(&[frame], brightness, duration_ms)
 }
 
-pub(super) fn animation_script(
+pub(crate) fn animation_script(
     animation: &str,
     brightness: u8,
     duration_ms: u64,
@@ -130,6 +130,27 @@ pub(super) fn animation_script(
         _ => return Err("Неизвестная сегментная анимация".into()),
     };
     overlay(&frames, brightness, duration_ms)
+}
+
+pub(crate) fn outcome(output: &[u8]) -> Result<&'static str, &'static str> {
+    match output.trim_ascii() {
+        b"completed" => Ok("completed"),
+        b"interrupted" => Ok("interrupted"),
+        _ => Err("Колонка не подтвердила результат показа"),
+    }
+}
+
+pub(crate) fn result(status: i32, output: &[u8]) -> Result<&'static str, &'static str> {
+    Err(match status {
+        0 => return outcome(output),
+        2 => "Эта оболочка не поддерживает дисплей Миди или нужные команды",
+        3 => "Дисплей занят системной синхронизацией. Повторите позже",
+        4 => "На дисплее уже выполняется другой показ",
+        5 => "Не удалось прочитать состояние сегментов дисплея",
+        6 => "Не удалось записать состояние сегментов дисплея",
+        7 => "Показ завершён, но восстановить дисплей полностью не удалось",
+        _ => "Колонка не выполнила команду дисплея",
+    })
 }
 
 fn glyph(byte: u8) -> Result<u8, String> {

@@ -60,35 +60,43 @@ pub async fn animate(
     if let Err(response) = device_exists(&state, &duid).await {
         return response;
     }
-    let Some((connection_id, capability)) = state.registry.display_capability(&duid) else {
-        return error(
-            StatusCode::CONFLICT,
-            "Нет актуальных данных о возможностях дисплея. Дождитесь подключения колонки",
-        );
-    };
     let DisplayAction::Animation {
         animation,
         duration_ms,
     } = input;
-    let directive = match capability.animation(&animation, duration_ms) {
-        Ok(directive) => directive,
-        Err(message) => return error(StatusCode::UNPROCESSABLE_ENTITY, message),
-    };
-    // Bind delivery to the same connection that reported support. A reconnect
-    // must not dispatch a command using the previous firmware's capabilities.
+    match queue(&state, &duid, &animation, duration_ms) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({"status": "queued"}))).into_response(),
+        Err((status, message)) => error(status, message),
+    }
+}
+
+pub(crate) fn queue(
+    state: &ApiState,
+    duid: &str,
+    animation: &str,
+    duration_ms: u64,
+) -> Result<(), (StatusCode, &'static str)> {
+    let (connection_id, capability) = state.registry.display_capability(duid).ok_or((
+        StatusCode::CONFLICT,
+        "Нет актуальных данных о возможностях дисплея. Дождитесь подключения колонки",
+    ))?;
+    let directive = capability
+        .animation(animation, duration_ms)
+        .map_err(|message| (StatusCode::UNPROCESSABLE_ENTITY, message))?;
+    // Only the connection that advertised the effect may receive it.
     if !state.registry.send_to_current(
-        &duid,
+        duid,
         connection_id,
         StationCommand::Directives {
             directives: vec![directive],
         },
     ) {
-        return error(
+        return Err((
             StatusCode::CONFLICT,
             "Подключение колонки изменилось. Обновите возможности дисплея",
-        );
+        ));
     }
-    (StatusCode::ACCEPTED, Json(json!({"status": "queued"}))).into_response()
+    Ok(())
 }
 
 async fn device_exists(state: &ApiState, duid: &str) -> Result<(), Response> {

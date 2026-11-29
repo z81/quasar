@@ -142,6 +142,19 @@ impl Scheduler {
     }
 
     pub async fn cancel_timer(&self, duid: &str, id: &str) -> Result<Schedule> {
+        self.cancel_timer_status(duid, id, true).await
+    }
+
+    pub(crate) async fn cancel_pending_timer(&self, duid: &str, id: &str) -> Result<Schedule> {
+        self.cancel_timer_status(duid, id, false).await
+    }
+
+    async fn cancel_timer_status(
+        &self,
+        duid: &str,
+        id: &str,
+        allow_ringing: bool,
+    ) -> Result<Schedule> {
         self.require_station(duid).await?;
         self.change(|doc| {
             let target = timer_mut(doc, duid, id)?;
@@ -149,6 +162,14 @@ impl Scheduler {
                 return super::busy();
             }
             let ringing = target.schedule.active_run_id.is_some();
+            if !allow_ringing
+                && (ringing || !matches!(target.schedule.status.as_str(), "scheduled" | "paused"))
+            {
+                return Err(ScheduleError::Conflict(
+                    "Состояние таймера изменилось. Откройте /timers и выберите текущий сигнал."
+                        .into(),
+                ));
+            }
             let now = timer_now();
             if ringing {
                 // A timer uses the same native signal channel as alarms.

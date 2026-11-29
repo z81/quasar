@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::device_access::operations::{self, Target};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Sample {
+pub(crate) struct Sample {
     pub at: i64,
     pub cpu_percent: Option<f64>,
     pub temperature_c: Option<f64>,
@@ -60,7 +60,7 @@ fn rounded(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
-pub(super) async fn collect(target: &Target) -> Result<(Sample, Value), String> {
+pub(crate) async fn collect(target: &Target) -> Result<(Sample, Value), String> {
     let (code, output) = operations::execute(target, include_str!("probe.sh")).await?;
     if code != 0 {
         return Err("Не удалось прочитать состояние колонки".into());
@@ -153,7 +153,7 @@ pub(super) fn valid_log_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-pub(super) async fn live(target: &Target) -> Result<Value, String> {
+pub(crate) async fn live(target: &Target) -> Result<Value, String> {
     let (code, output) = operations::execute(target, include_str!("live.sh")).await?;
     if code != 0 {
         return Err("Не удалось прочитать дисплей и подсветку".into());

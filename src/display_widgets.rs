@@ -97,6 +97,10 @@ impl Registry {
             .cloned()
             .unwrap_or_default()
     }
+    pub(crate) fn sensor_label(&self, id: &str) -> Option<String> {
+        self.get(id).config.sensor.map(|sensor| sensor.phrase)
+    }
+
     pub fn for_phrase(&self, id: &str, spoken: &str) -> Option<Entry> {
         let entries = self.entries.read().unwrap();
         let entry = entries.get(id)?;
@@ -202,18 +206,15 @@ async fn show(
     if let Err(r) = ops::authorize(&ctx.api, &ctx.auth, &id, &headers, true).await {
         return r;
     }
-    let entry = ctx.api.registry.widgets.get(&id);
-    match show_sensor(
-        &ctx.api.storage,
-        &ctx.api.runtime.snapshot().mcp,
-        &id,
-        &entry,
-    )
-    .await
-    {
+    match show_selected(&ctx.api, &id).await {
         Ok(value) => Json(json!({"value":value})).into_response(),
         Err(error) => ops::error(StatusCode::CONFLICT, error),
     }
+}
+
+pub(crate) async fn show_selected(api: &ApiState, id: &str) -> Result<String, String> {
+    let entry = api.registry.widgets.get(id);
+    show_sensor(&api.storage, &api.runtime.snapshot().mcp, id, &entry).await
 }
 
 async fn reading(mcp: &Mcp, sensor: &Sensor) -> Result<(String, bool), String> {

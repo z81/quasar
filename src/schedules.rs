@@ -166,6 +166,62 @@ impl Scheduler {
         Ok(items)
     }
 
+    pub(crate) async fn item(&self, duid: &str, id: &str) -> Result<Schedule> {
+        let (_, mut doc) = self.read().await?;
+        let entry = find_mut(&mut doc, duid, id)?;
+        let mut item = entry.schedule.clone();
+        if item.kind != Kind::Timer {
+            item.upcoming = entry.upcoming()?;
+        }
+        Ok(item)
+    }
+
+    pub(crate) async fn set_music(
+        &self,
+        duid: &str,
+        id: &str,
+        mut music: Option<ScheduleMusic>,
+    ) -> Result<Schedule> {
+        if let Some(music) = &mut music {
+            validate_music(music)?;
+        }
+        self.require_station(duid).await?;
+        self.change(|doc| {
+            let entry = find_mut(doc, duid, id)?;
+            calendar(entry)?;
+            editable(entry)?;
+            entry.schedule.music = music.clone();
+            entry.schedule.updated_at = stamp(Utc::now());
+            Ok(entry.schedule.clone())
+        })
+        .await
+    }
+
+    pub(crate) async fn set_volume(
+        &self,
+        duid: &str,
+        id: &str,
+        volume: Option<AlarmVolume>,
+    ) -> Result<Schedule> {
+        if let Some(plan) = volume {
+            plan.validate()?;
+        }
+        self.require_station(duid).await?;
+        self.change(|doc| {
+            let entry = find_mut(doc, duid, id)?;
+            editable(entry)?;
+            if entry.schedule.kind != Kind::Alarm {
+                return Err(ScheduleError::Invalid(
+                    "Нарастание доступно для будильников.".into(),
+                ));
+            }
+            entry.schedule.volume = volume;
+            entry.schedule.updated_at = stamp(Utc::now());
+            Ok(entry.schedule.clone())
+        })
+        .await
+    }
+
     pub async fn create(&self, duid: &str, input: Input) -> Result<Schedule> {
         self.require_station(duid).await?;
         let now = Utc::now();
@@ -221,27 +277,52 @@ impl Scheduler {
     }
 
     pub async fn update(&self, duid: &str, id: &str, input: Input) -> Result<Schedule> {
+        self.save_input(duid, id, input, None).await
+    }
+
+    // Calendar queries may run concurrently with edits from the dashboard. A
+    // recurrence edit changes only timing and keeps the current title, track and volume.
+    pub(crate) async fn update_recurrence(
+        &self,
+        original: &Schedule,
+        input: Input,
+    ) -> Result<Schedule> {
+        self.save_input(&original.duid, &original.id, input, Some(original))
+            .await
+    }
+
+    async fn save_input(
+        &self,
+        duid: &str,
+        id: &str,
+        input: Input,
+        original: Option<&Schedule>,
+    ) -> Result<Schedule> {
         self.require_station(duid).await?;
         let now = Utc::now();
         let (input, next, meetings) = self.prepare(input, now).await?;
+        let original_timing = original.map(|s| (s.input(), &s.next_run_at));
         self.change(|doc| {
             let entry = find_mut(doc, duid, id)?;
             calendar(entry)?;
             editable(entry)?;
             let item = &mut entry.schedule;
-            let calendar_changed = item.rule != input.rule
-                || item.kind != input.kind
-                || item.time != input.time
-                || item.date != input.date
-                || item.weekdays != input.weekdays
-                || item.timezone != input.timezone
-                || item.enabled != input.enabled;
+            if let Some((before, expected_next)) = &original_timing {
+                if !same_timing(item, before) || &item.next_run_at != *expected_next {
+                    return Err(ScheduleError::Conflict(
+                        "Расписание изменилось. Откройте запись заново.".into(),
+                    ));
+                }
+            }
+            let calendar_changed = !same_timing(item, &input);
             item.rule = input.rule.clone();
             item.kind = input.kind;
-            item.title = input.title.clone();
-            item.text = input.text.clone();
-            item.music = input.music.clone();
-            item.volume = input.volume;
+            if original.is_none() {
+                item.title = input.title.clone();
+                item.text = input.text.clone();
+                item.music = input.music.clone();
+                item.volume = input.volume;
+            }
             item.time = input.time.clone();
             item.date = input.date.clone();
             item.weekdays = input.weekdays.clone();
@@ -381,7 +462,8 @@ impl Scheduler {
     }
 
     pub async fn stop(&self, duid: &str, id: &str) -> Result<Schedule> {
-        self.end_alarm(duid, ActiveSignal::Schedule(id), false).await
+        self.end_alarm(duid, ActiveSignal::Schedule(id), false)
+            .await
     }
 
     pub async fn snooze(&self, duid: &str, id: &str) -> Result<Schedule> {
@@ -604,6 +686,16 @@ fn find_mut<'a>(doc: &'a mut Document, duid: &str, id: &str) -> Result<&'a mut E
         .iter_mut()
         .find(|entry| entry.schedule.duid == duid && entry.schedule.id == id)
         .ok_or(ScheduleError::NotFound)
+}
+
+fn same_timing(item: &Schedule, input: &Input) -> bool {
+    item.rule == input.rule
+        && item.kind == input.kind
+        && item.time == input.time
+        && item.date == input.date
+        && item.weekdays == input.weekdays
+        && item.timezone == input.timezone
+        && item.enabled == input.enabled
 }
 
 fn editable(entry: &Entry) -> Result<()> {

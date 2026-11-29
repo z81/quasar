@@ -104,3 +104,14 @@ pub(crate) fn snapshot(level: &str, search: &str, limit: usize) -> Snapshot {
     Snapshot { started_at: buffer.started_at.clone(), capacity: CAPACITY,
         retained: buffer.entries.len(), matched, entries }
 }
+
+/// Event metadata for external owner notifications. Free-form log fields stay in the panel.
+pub(crate) fn headers(limit: usize) -> Vec<(String, String, String)> {
+    let buffer = buffer().lock().unwrap_or_else(PoisonError::into_inner);
+    buffer
+        .entries
+        .iter()
+        .skip(buffer.entries.len().saturating_sub(limit))
+        .map(|entry| (entry.at.clone(), entry.level.clone(), entry.target.clone()))
+        .collect()
+}

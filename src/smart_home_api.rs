@@ -41,22 +41,37 @@ async fn action(
     if let Err(error) = exists(&state, &duid).await {
         return error;
     }
+    match send(&state.registry, &duid, action) {
+        Ok(message) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"status":"queued","message":message})),
+        )
+            .into_response(),
+        Err(message) => error(StatusCode::CONFLICT, message),
+    }
+}
+
+pub(crate) fn send(
+    registry: &crate::connections::ConnectionRegistry,
+    duid: &str,
+    action: Action,
+) -> Result<&'static str, &'static str> {
     if matches!(action, Action::Refresh) {
-        return if state
-            .registry
-            .send_one(&duid, StationCommand::RefreshSmartHome)
-        {
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({"status":"queued","message":"Состояние запрошено у станции."})),
+        return registry
+            .send_one(duid, StationCommand::RefreshSmartHome)
+            .then_some("Состояние запрошено у станции.")
+            .ok_or("Колонка не подключена");
+    }
+    registry
+        .smart_home
+        .dispatch(duid, action, |id, directive| {
+            registry.send_to_current(
+                duid,
+                id,
+                StationCommand::Directives {
+                    directives: vec![directive],
+                },
             )
-                .into_response()
-        } else {
-            error(StatusCode::CONFLICT, "Колонка не подключена")
-        };
-    }
-    match state.registry.smart_home.dispatch(&duid, action, |id,directive| state.registry.send_to_current(&duid,id,StationCommand::Directives { directives:vec![directive] })) {
-        Ok(()) => (StatusCode::ACCEPTED,Json(json!({"status":"queued","message":"Команда отправлена. Выполнение подтверждается состоянием станции."}))).into_response(),
-        Err(message) => error(StatusCode::CONFLICT,message),
-    }
+        })?;
+    Ok("Команда отправлена. Выполнение подтверждается состоянием станции.")
 }

@@ -34,13 +34,7 @@ async fn library(
     if let Err(response) = authorize(&state, &auth, &duid, &headers, false).await {
         return response;
     }
-    forward(
-        &state,
-        &duid,
-        None,
-        reqwest::Body::from(r#"{"action":"spoken_library"}"#),
-    )
-    .await
+    response(command(&state, &duid, json!({"action":"spoken_library"})).await)
 }
 
 async fn action(
@@ -53,7 +47,7 @@ async fn action(
     if let Err(response) = authorize(&state, &auth, &duid, &headers, true).await {
         return response;
     }
-    forward(&state, &duid, None, reqwest::Body::from(body.to_string())).await
+    response(command(&state, &duid, body).await)
 }
 
 #[derive(Deserialize)]
@@ -72,13 +66,10 @@ async fn upload(
     if let Err(response) = authorize(&state, &auth, &duid, &headers, true).await {
         return response;
     }
-    let title = input.title.trim();
-    if title.is_empty() || title.chars().count() > 240 {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "Название аудиофайла должно содержать от 1 до 240 символов",
-        );
-    }
+    let title = match upload_title(&input.title) {
+        Ok(title) => title,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
     if headers
         .get("content-length")
         .and_then(|h| h.to_str().ok())
@@ -87,13 +78,59 @@ async fn upload(
     {
         return error(StatusCode::PAYLOAD_TOO_LARGE, "Аудиофайл больше 512 МиБ");
     }
-    forward(
-        &state,
-        &duid,
-        Some(title),
-        reqwest::Body::wrap_stream(body.into_data_stream()),
+    response(
+        forward(
+            &state,
+            &duid,
+            Some(title),
+            reqwest::Body::wrap_stream(body.into_data_stream()),
+        )
+        .await,
     )
-    .await
+}
+
+fn upload_title(title: &str) -> Result<&str, &'static str> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 240 {
+        Err("Название аудиофайла должно содержать от 1 до 240 символов")
+    } else {
+        Ok(title)
+    }
+}
+
+pub(crate) async fn import_book(
+    state: &ApiState,
+    duid: &str,
+    name: &str,
+    title: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let title = if title.trim().is_empty() {
+        std::path::Path::new(name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Аудиокнига")
+    } else {
+        title
+    };
+    let title = upload_title(title)?;
+    forward(state, duid, Some(title), reqwest::Body::from(bytes))
+        .await
+        .map(|_| ())
+        .map_err(|(_, message)| message)
+}
+
+type LibraryResult = Result<Value, (StatusCode, String)>;
+
+fn response(result: LibraryResult) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err((status, message)) => error(status, &message),
+    }
+}
+
+pub(crate) async fn command(state: &ApiState, duid: &str, body: Value) -> LibraryResult {
+    forward(state, duid, None, reqwest::Body::from(body.to_string())).await
 }
 
 async fn forward(
@@ -101,14 +138,14 @@ async fn forward(
     duid: &str,
     title: Option<&str>,
     body: reqwest::Body,
-) -> Response {
+) -> LibraryResult {
     let ctx = state.runtime.snapshot();
     let remote = &ctx.remote;
     if !remote.owns("spoken_library") {
-        return error(
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Для книг и подкастов подключите обновлённый аудиосервис",
-        );
+            "Для книг и подкастов подключите обновлённый аудиосервис".into(),
+        ));
     }
     let path = if title.is_some() {
         "spoken_upload"
@@ -116,7 +153,10 @@ async fn forward(
         "spoken"
     };
     let Some(mut url) = remote.generated_library_url(duid, path) else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Аудиосервис не подключён");
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Аудиосервис не подключён".into(),
+        ));
     };
     if let Some(title) = title {
         url.query_pairs_mut().append_pair("title", title);
@@ -137,18 +177,21 @@ async fn forward(
         .send()
         .await;
     let Ok(response) = result else {
-        return error(StatusCode::BAD_GATEWAY, "Аудиосервис не ответил");
+        return Err((StatusCode::BAD_GATEWAY, "Аудиосервис не ответил".into()));
     };
     let status = response.status();
     match response.json::<Value>().await {
-        Ok(value) if status.is_success() && value["duid"] == duid => Json(value).into_response(),
-        Ok(value) if !status.is_success() => (
+        Ok(value) if status.is_success() && value["duid"] == duid => Ok(value),
+        Ok(value) if !status.is_success() => Err((
             status,
-            Json(
-                json!({"error":value["detail"].as_str().unwrap_or("Аудиосервис отклонил запрос")}),
-            ),
-        )
-            .into_response(),
-        _ => error(StatusCode::BAD_GATEWAY, "Некорректный ответ аудиосервиса"),
+            value["detail"]
+                .as_str()
+                .unwrap_or("Аудиосервис отклонил запрос")
+                .to_owned(),
+        )),
+        _ => Err((
+            StatusCode::BAD_GATEWAY,
+            "Некорректный ответ аудиосервиса".into(),
+        )),
     }
 }

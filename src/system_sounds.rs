@@ -107,27 +107,47 @@ async fn list(
         Err(r) => return r,
     };
     let _guard = state.changes.lock().await;
-    match operations::execute(&target, shell::LIST).await {
-        Ok((0, bytes)) => {
-            let mut entries = Vec::new();
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                let values: Vec<_> = line.split('|').collect();
-                if values.len() != 5 || validate(values[0], values[1]).is_err() {
-                    continue;
-                }
-                entries.push(json!({"group":values[0],"name":values[1],"bytes":values[2].parse::<u64>().unwrap_or(0),"custom":values[3]=="1","persistent":values[4]=="1"}));
-            }
-            Json(json!({"items":entries,"message":"Предпрослушивание звучит только в браузере. Изменение применяется к следующим обращениям прошивки к файлу."})).into_response()
-        }
-        Ok((_, bytes)) => operations::error(
-            StatusCode::CONFLICT,
-            String::from_utf8_lossy(&bytes)
-                .chars()
-                .take(1000)
-                .collect::<String>(),
-        ),
-        Err(error) => operations::error(StatusCode::BAD_GATEWAY, error),
+    match sounds(&target).await {
+        Ok(entries) => Json(json!({"items":entries,"message":"Предпрослушивание звучит только в браузере. Изменение применяется к следующим обращениям прошивки к файлу."})).into_response(),
+        Err((code, error)) => operations::error(code, error),
     }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct Sound {
+    pub group: String,
+    pub name: String,
+    bytes: u64,
+    pub custom: bool,
+    persistent: bool,
+}
+
+pub(crate) async fn sounds(target: &Target) -> Result<Vec<Sound>, (StatusCode, String)> {
+    let (code, bytes) = operations::execute(target, shell::LIST)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error))?;
+    if code != 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "Не удалось прочитать звуки прошивки".into(),
+        ));
+    }
+    let mut entries = Vec::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let fields: Vec<_> = line.split('|').collect();
+        if let [group, name, size, custom, persistent] = fields.as_slice() {
+            if validate(group, name).is_ok() {
+                entries.push(Sound {
+                    group: (*group).into(),
+                    name: (*name).into(),
+                    bytes: size.parse().unwrap_or_default(),
+                    custom: *custom == "1",
+                    persistent: *persistent == "1",
+                });
+            }
+        }
+    }
+    Ok(entries)
 }
 
 async fn preview(
@@ -144,35 +164,9 @@ async fn preview(
         Err(r) => return r,
     };
     let _guard = state.changes.lock().await;
-    let stock = format!("/system/vendor/quasar/sounds/{group}/{name}");
-    let original = format!("{ORIGINALS}/{group}/{name}");
-    let path = if options.original {
-        match operations::execute(
-            &target,
-            &format!("test -f {}", operations::quote(&original)),
-        )
-        .await
-        {
-            Ok((0, _)) => original,
-            _ => stock,
-        }
-    } else {
-        stock
-    };
-    let bytes = match operations::pull(&target, &path, MAX_SOUND).await {
-        Ok(b) => b,
-        Err(e) => return operations::error(StatusCode::BAD_GATEWAY, e),
-    };
-    let mime = match audio::format(&bytes) {
-        Ok("wav") => "audio/wav",
-        Ok("mp3") => "audio/mpeg",
-        Ok("ogg") => "audio/ogg",
-        _ => {
-            return operations::error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Формат звука не поддерживается браузером",
-            )
-        }
+    let (bytes, mime) = match read_sound(&target, &group, &name, options.original).await {
+        Ok(value) => value,
+        Err((code, message)) => return operations::error(code, message),
     };
     let mut response = bytes.into_response();
     response
@@ -187,6 +181,47 @@ async fn preview(
         HeaderValue::from_static("nosniff"),
     );
     response
+}
+
+pub(crate) async fn read_sound(
+    target: &Target,
+    group: &str,
+    name: &str,
+    original_file: bool,
+) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+    validate(group, name).map_err(|_| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Выберите звук из списка".to_owned(),
+        )
+    })?;
+    let stock = format!("/system/vendor/quasar/sounds/{group}/{name}");
+    let original = format!("{ORIGINALS}/{group}/{name}");
+    let path = if original_file {
+        match operations::execute(target, &format!("test -f {}", operations::quote(&original)))
+            .await
+        {
+            Ok((0, _)) => original,
+            _ => stock,
+        }
+    } else {
+        stock
+    };
+    let bytes = operations::pull(target, &path, MAX_SOUND)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    let mime = match audio::format(&bytes) {
+        Ok("wav") => "audio/wav",
+        Ok("mp3") => "audio/mpeg",
+        Ok("ogg") => "audio/ogg",
+        _ => {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Формат звука не поддерживается".into(),
+            ))
+        }
+    };
+    Ok((bytes, mime))
 }
 
 async fn replace(

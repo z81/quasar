@@ -40,12 +40,32 @@ pub(super) struct Update {
 
 pub(super) struct Input<'a> {
     pub chat: i64,
+    sender: &'a Value,
     pub text: &'a str,
+    file: Option<&'a Value>,
     pub callback: Option<&'a str>,
 }
 
+impl Input<'_> {
+    pub fn display_name(&self) -> String {
+        let full_name = ["first_name", "last_name"]
+            .iter()
+            .filter_map(|k| self.sender[k].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let name: String = full_name.chars().filter(|c| {
+            !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }).take(64).collect();
+        if name.trim().is_empty() {
+            "Пользователь Telegram".into()
+        } else {
+            name
+        }
+    }
+}
+
 impl Update {
-    pub fn input(&self) -> Option<Input<'_>> {
+    pub fn input(&self, recovering: bool) -> Option<Input<'_>> {
         let (message, sender, text, callback) = if let Some(query) = self.callback_query.as_ref() {
             let message = &query["message"];
             (
@@ -59,10 +79,18 @@ impl Update {
             let age = chrono::Utc::now()
                 .timestamp()
                 .saturating_sub(message["date"].as_i64()?);
-            if !(0..=120).contains(&age) {
+            if age < 0 || (!recovering && age > 120) {
                 return None;
             }
-            (message, &message["from"], message["text"].as_str()?, None)
+            (
+                message,
+                &message["from"],
+                message["text"]
+                    .as_str()
+                    .or_else(|| message["caption"].as_str())
+                    .unwrap_or("/menu"),
+                None,
+            )
         };
         let chat = message["chat"]["id"].as_i64()?;
         if message["chat"]["type"] != "private"
@@ -74,13 +102,96 @@ impl Update {
         }
         Some(Input {
             chat,
+            sender,
             text,
             callback,
+            file: if callback.is_some() {
+                None
+            } else {
+                message.get("audio").or_else(|| message.get("document"))
+            },
         })
     }
 }
 
+pub(super) struct BookUpload<'a> {
+    bot: &'a Bot,
+    token: &'a str,
+    file: &'a Value,
+}
+
+impl BookUpload<'_> {
+    pub async fn import(
+        self,
+        api: &crate::api::ApiState,
+        duid: &str,
+        title: &str,
+    ) -> Result<String, String> {
+        const LIMIT: u64 = 20 * 1024 * 1024;
+        let too_large = "Через Telegram можно загрузить до 20 МБ. Для больших книг используйте загрузку в пульте.";
+        let name = self.file["file_name"]
+            .as_str()
+            .and_then(|s| s.rsplit(['/', '\\']).next())
+            .filter(|n| !n.is_empty() && n.len() <= 255 && !n.chars().any(char::is_control))
+            .ok_or("У файла нет допустимого имени.")?;
+        let id = self.file["file_id"].as_str().ok_or("Файл недоступен.")?;
+        if self.file["file_size"].as_u64().is_some_and(|s| s > LIMIT) {
+            return Err(too_large.into());
+        }
+        let meta = self
+            .bot
+            .request(self.token, "getFile", json!({"file_id":id}), 9)
+            .await
+            .map_err(|e| e.message)?;
+        if meta["file_size"].as_u64().is_some_and(|s| s > LIMIT) {
+            return Err(too_large.into());
+        }
+        let path = meta["file_path"]
+            .as_str()
+            .filter(|p| {
+                p.split('/').all(|x| {
+                    !x.is_empty()
+                        && x != "."
+                        && x != ".."
+                        && x.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                })
+            })
+            .ok_or("Telegram не вернул файл.")?;
+        let mut response = self
+            .bot
+            .0
+            .get(format!("{ENDPOINT}/file/bot{}/{path}", self.token))
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| "Не удалось скачать файл из Telegram.")?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "Загрузка файла прервалась.")?
+        {
+            if (bytes.len() + chunk.len()) as u64 > LIMIT {
+                return Err(too_large.into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        crate::spoken::import_book(api, duid, name, title, bytes).await?;
+        Ok("Аудиокнига добавлена. Откройте /music books.".into())
+    }
+}
+
 impl Bot {
+    pub fn upload<'a>(&'a self, token: &'a str, input: &Input<'a>) -> Option<BookUpload<'a>> {
+        input.file.map(|file| BookUpload {
+            bot: self,
+            token,
+            file,
+        })
+    }
+
     pub fn new() -> Self {
         Self(
             Client::builder()
@@ -106,6 +217,10 @@ impl Bot {
             .send()
             .await
             .map_err(|_| Failure::new(0, None))?;
+        Self::decode(response).await
+    }
+
+    async fn decode(response: reqwest::Response) -> Result<Value, Failure> {
         let code = u64::from(response.status().as_u16());
         let result: Value = response
             .json()
@@ -137,18 +252,18 @@ impl Bot {
         &self,
         token: &str,
         offset: i64,
-        tail: bool,
+        wait_seconds: u8,
     ) -> Result<Vec<Update>, Failure> {
         let result = self.request(token, "getUpdates", json!({
-            "offset": offset, "limit": if tail {1} else {25}, "timeout": if tail {0} else {25},
+            "offset": offset, "limit": if offset == -1 {1} else {25}, "timeout": wait_seconds,
             "allowed_updates":["message","callback_query"]
-        }), if tail { 9 } else { 35 }).await?;
+        }), u64::from(wait_seconds) + 10).await?;
         serde_json::from_value(result).map_err(|_| Failure::new(0, None))
     }
 
     pub async fn clear_queue(&self, token: &str) -> Result<i64, Failure> {
         Ok(self
-            .updates(token, -1, true)
+            .updates(token, -1, 0)
             .await?
             .last()
             .map(|u| u.update_id + 1)
@@ -200,6 +315,33 @@ impl Bot {
                 })
                 .collect();
             body["reply_markup"] = json!({"inline_keyboard":rows});
+        }
+        if let Some(file) = reply.attachment {
+            let (method, field) = if file.mime == "audio/mpeg" {
+                ("sendAudio", "audio")
+            } else {
+                ("sendDocument", "document")
+            };
+            let part = reqwest::multipart::Part::bytes(file.bytes)
+                .file_name(file.filename)
+                .mime_str(&file.mime)
+                .map_err(|_| Failure::new(0, None))?;
+            let mut form = reqwest::multipart::Form::new()
+                .text("chat_id", chat.to_string())
+                .text("caption", reply.text.chars().take(1024).collect::<String>())
+                .part(field, part);
+            if let Some(keyboard) = body.get("reply_markup") {
+                form = form.text("reply_markup", keyboard.to_string());
+            }
+            let response = self
+                .0
+                .post(format!("{ENDPOINT}/bot{token}/{method}"))
+                .multipart(form)
+                .timeout(Duration::from_secs(35))
+                .send()
+                .await
+                .map_err(|_| Failure::new(0, None))?;
+            return Self::decode(response).await.map(|_| ());
         }
         self.request(token, "sendMessage", body, 9)
             .await

@@ -144,17 +144,17 @@ fn BotSettings(state: ControlState) -> Element {
             if let Some(reason) = info.status {
                 p { class: "form-feedback failure", role: "status", "{reason}" }
             }
-            h3 { "Личный чат" }
+            h3 { "Владелец и участники" }
             if info.linked {
-                p { class: "form-help", role: "status", "Чат привязан. Команда /help открывает меню управления колонкой." }
+                p { class: "form-help", role: "status", "Чат владельца привязан. Поделитесь с участниками ссылкой на бота выше. Когда человек напишет боту, вы получите заявку. Управление доступом — /users." }
                 if unlinking() {
-                    p { class: "form-help", "Отвязать чат и закрыть ему доступ к колонке?" }
+                    p { class: "form-help", "Отвязать владельца? Все участники потеряют доступ, а заявки будут удалены." }
                     div { class: "gm-actions",
                         button { class: "qc-button", r#type: "button", disabled: controls_disabled, onclick: move |_| submit.call(json!({"action":"unlink"})), "Да, отвязать" }
                         button { class: "qc-button", r#type: "button", disabled: busy(), onclick: move |_| unlinking.set(false), "Отмена" }
                     }
                 } else {
-                    button { class: "text-button", r#type: "button", disabled: controls_disabled, onclick: move |_| unlinking.set(true), "Отвязать чат" }
+                    button { class: "text-button", r#type: "button", disabled: controls_disabled, onclick: move |_| unlinking.set(true), "Отвязать владельца" }
                 }
             } else if let Some(invite) = invitation() {
                 Pairing { key: "{invite.code}", state, invite, bot_url: bot_url.clone(),
@@ -168,9 +168,9 @@ fn BotSettings(state: ControlState) -> Element {
                     }
                 }
             } else if info.enabled {
-                p { class: "form-help", "Создайте одноразовую ссылку и откройте её в своём Telegram." }
+                p { class: "form-help", "Откройте одноразовую ссылку в своём Telegram, чтобы стать владельцем и одобрять заявки." }
                 button { class: "qc-button qc-primary", r#type: "button", disabled: controls_disabled, onclick: move |_| submit.call(json!({"action":"pair"})),
-                    Icon { name: "user", size: 16 } "Привязать чат"
+                    Icon { name: "user", size: 16 } "Привязать владельца"
                 }
             } else {
                 p { class: "form-help", "Включите бота, чтобы привязать личный чат." }

@@ -13,9 +13,16 @@ use crate::{
 };
 
 type Button = (String, String);
-const PAGE: usize = 8;
+pub(super) const PAGE: usize = 8;
+
+pub(super) struct Attachment {
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
 
 pub(super) struct Reply {
+    pub attachment: Option<Attachment>,
     pub text: String,
     pub keyboard: Vec<Vec<Button>>,
     /// Only an explicit choice updates the paired chat.
@@ -23,15 +30,16 @@ pub(super) struct Reply {
 }
 
 impl Reply {
-    fn new(text: impl Into<String>) -> Self {
+    pub(super) fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             keyboard: vec![],
+            attachment: None,
             selected: None,
         }
     }
 
-    fn row(&mut self, buttons: &[(&str, &str)]) {
+    pub(super) fn row(&mut self, buttons: &[(&str, &str)]) {
         self.keyboard.push(
             buttons
                 .iter()
@@ -42,6 +50,22 @@ impl Reply {
 }
 
 pub(super) const MENU: &[(&str, &str)] = &[
+    ("menu", "Открыть пульт"),
+    ("station", "Состояние колонки, диагностика, звуки и голоса"),
+    ("anim", "Дисплей, кольцо и логотип"),
+    ("home", "Комнаты и устройства умного дома"),
+    ("music", "Spotify, своя музыка, книги и подкасты"),
+    ("scenes", "Запуск сценариев колонки"),
+    ("reminders", "Открыть напоминания"),
+    (
+        "remind",
+        "Добавить напоминание, например /remind 19:00 Полить цветы",
+    ),
+    ("weather", "Погода для выбранной колонки"),
+    ("favorites", "Избранные команды пульта"),
+    ("history", "История и разбор реплик"),
+    ("ask", "Задать вопрос Алисе в чате"),
+    ("book", "Добавить аудиокнигу из вложения"),
     ("devices", "Выбрать колонку"),
     ("status", "Узнать, что играет и какая громкость"),
     ("play", "Продолжить музыку"),
@@ -68,7 +92,10 @@ pub(super) const MENU: &[(&str, &str)] = &[
         "alarm",
         "Поставить ближайший разовый будильник, например /alarm 07:30 Подъём",
     ),
-    ("alarms", "Посмотреть будильники, отложить или остановить звонок"),
+    (
+        "alarms",
+        "Посмотреть будильники, отложить или остановить звонок",
+    ),
     (
         "say",
         "Произнести текст на колонке, например /say Доброе утро",
@@ -76,7 +103,7 @@ pub(super) const MENU: &[(&str, &str)] = &[
     ("help", "Справка по командам"),
 ];
 
-fn split(input: &str) -> (&str, &str) {
+pub(super) fn split(input: &str) -> (&str, &str) {
     input
         .trim()
         .split_once(char::is_whitespace)
@@ -87,7 +114,7 @@ fn station_key(station: &StationSummary) -> String {
     hex::encode(&Sha256::digest(station.duid.as_bytes())[..8])
 }
 
-fn page_number(input: &str, total: usize) -> Option<usize> {
+pub(super) fn page_number(input: &str, total: usize) -> Option<usize> {
     let page = if input.is_empty() {
         1
     } else {
@@ -98,7 +125,7 @@ fn page_number(input: &str, total: usize) -> Option<usize> {
         .then(|| page - 1)
 }
 
-fn pages(reply: &mut Reply, command: &str, page: usize, total: usize) {
+pub(super) fn pages(reply: &mut Reply, command: &str, page: usize, total: usize) {
     let mut nav = vec![];
     if page > 0 {
         nav.push(("← Назад".into(), format!("{command} {page}")));
@@ -147,7 +174,13 @@ fn devices(
     reply
 }
 
-pub(super) async fn handle(api: &ApiState, selected: Option<&str>, text: &str) -> Reply {
+pub(super) async fn handle(
+    api: &ApiState,
+    automations: &std::sync::Arc<crate::automations::AutomationState>,
+    selected: Option<&str>,
+    text: &str,
+    upload: Option<super::bot::BookUpload<'_>>,
+) -> Reply {
     let (button_station, text) = match text.strip_prefix('~') {
         Some(tagged) => {
             let (key, command) = split(tagged);
@@ -161,8 +194,29 @@ pub(super) async fn handle(api: &ApiState, selected: Option<&str>, text: &str) -
             .iter()
             .map(|(command, description)| format!("/{command} — {description}"))
             .collect::<Vec<_>>();
-        let mut reply = Reply::new(lines.join("\n"));
-        reply.row(&[("Колонки", "/devices"), ("Состояние", "/status")]);
+        let mut reply = if cmd == "/help" {
+            Reply::new(lines.join("\n"))
+        } else {
+            Reply::new("Пульт Quasar")
+        };
+        reply.row(&[("Музыка", "/music"), ("Дисплей и свет", "/anim")]);
+        reply.row(&[("Умный дом", "/home"), ("Сценарии", "/scenes")]);
+        reply.row(&[
+            ("Таймеры", "/timers"),
+            ("Будильники", "/alarms"),
+            ("Напоминания", "/reminders"),
+        ]);
+        reply.row(&[
+            ("Погода", "/weather"),
+            ("История", "/history"),
+            ("Алиса", "/ask"),
+        ]);
+        reply.row(&[
+            ("Колонки", "/devices"),
+            ("Диагностика", "/station"),
+            ("Плеер", "/status"),
+        ]);
+        reply.row(&[("Избранное", "/favorites"), ("Справка", "/help")]);
         return reply;
     }
     let mut stations = match api.storage.list().await {
@@ -213,7 +267,25 @@ pub(super) async fn handle(api: &ApiState, selected: Option<&str>, text: &str) -
         reply.row(&[("Управление", "/status"), ("Колонки", "/devices")]);
         return reply;
     }
-    let mut reply = match station_command(api, station, cmd, args).await {
+    let saved;
+    let (cmd, args) = if cmd == "/fav" {
+        let Some(action) = super::favorites::get(api, &station.duid, args).await else {
+            return Reply::new("Команда недоступна. Откройте /favorites.");
+        };
+        saved = action;
+        (saved.0, saved.1.as_str())
+    } else {
+        (cmd, args)
+    };
+    let result = if cmd == "/book" {
+        match upload {
+            Some(upload) => upload.import(api, &station.duid, args).await.map(Reply::new),
+            None => Ok(Reply::new("Отправьте аудиокнигу файлом с подписью /book Название. Размер файла для Telegram — до 20 МБ.")),
+        }
+    } else {
+        station_command(api, automations, station, cmd, args).await
+    };
+    let mut reply = match result {
         Ok(reply) => reply,
         Err(message) => Reply::new(message),
     };
@@ -228,12 +300,21 @@ pub(super) async fn handle(api: &ApiState, selected: Option<&str>, text: &str) -
 
 async fn station_command(
     api: &ApiState,
+    automations: &std::sync::Arc<crate::automations::AutomationState>,
     station: &StationSummary,
     cmd: &str,
     args: &str,
 ) -> Result<Reply, String> {
     let id = &station.duid;
     match cmd {
+        "/favorites" => super::favorites::list(api, id, args).await,
+        "/station" => super::station::handle(api, station, args).await,
+        "/scenes" => super::scenes::handle(automations, station, args).await,
+        "/anim" => super::animations::handle(api, station, args).await,
+        "/home" => super::home::handle(api, station, args).await,
+        "/music" => super::media::handle(api, station, args).await,
+        "/ev" => super::events::handle(api, station, args).await,
+        "/history" | "/weather" | "/ask" => super::overview::handle(api, station, cmd, args).await,
         "/status" if args.is_empty() => {
             let mut reply = if api.registry.is_connected(id) {
                 let status =
@@ -380,13 +461,17 @@ async fn station_command(
                 item.title, minutes, station.name
             )))
         }
-        "/alarm" => {
+        "/alarm" | "/remind" => {
+            let reminder = cmd == "/remind";
             let (clock, title) = split(args);
             let at = NaiveTime::parse_from_str(clock, "%H:%M")
                 .ok()
                 .filter(|t| t.format("%H:%M").to_string() == clock)
                 .ok_or("Укажите время колонки, например /alarm 07:30 Подъём")?;
-            if api.registry.alarm_support(id) == Some(false) {
+            if reminder && title.is_empty() {
+                return Err("Добавьте текст, например /remind 19:00 Полить цветы".into());
+            }
+            if !reminder && api.registry.alarm_support(id) == Some(false) {
                 return Err("Колонка не поддерживает штатный будильник".into());
             }
             let timezone = schedule_api::default_timezone(&api.registry, id);
@@ -406,9 +491,27 @@ async fn station_command(
                 today.succ_opt().ok_or("Некорректная дата будильника")?
             };
             let input = Input {
-                kind: Kind::Alarm,
-                title: title.into(),
-                text: String::new(),
+                kind: if reminder {
+                    Kind::Reminder
+                } else {
+                    Kind::Alarm
+                },
+                title: if reminder {
+                    title
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect()
+                } else {
+                    title.into()
+                },
+                text: if reminder {
+                    title.into()
+                } else {
+                    String::new()
+                },
                 music: None,
                 volume: None,
                 rule: None,
@@ -448,30 +551,34 @@ async fn station_command(
             };
             Ok(Reply::new(format!("{} · {action}", item.title)))
         }
-        "/timers" | "/alarms" => {
-            let timers = cmd == "/timers";
+        "/timers" | "/alarms" | "/reminders" => {
+            let kind = match cmd {
+                "/timers" => Kind::Timer,
+                "/alarms" => Kind::Alarm,
+                _ => Kind::Reminder,
+            };
+            let timers = kind == Kind::Timer;
             let items = if timers {
                 api.schedules.list_timers(id).await
             } else {
                 api.schedules.list(id).await
             }
             .map_err(|e| e.to_string())?;
-            let items: Vec<_> = items
-                .into_iter()
-                .filter(|s| {
-                    if timers {
-                        s.enabled || s.active_run_id.is_some() || s.status == "paused"
-                    } else {
-                        s.kind == Kind::Alarm
-                    }
-                })
-                .collect();
+            let items: Vec<_> = items.into_iter().filter(|s| s.kind == kind).collect();
             let page =
                 page_number(args, items.len()).ok_or("Укажите существующую страницу списка")?;
             let mut lines = vec![if timers {
                 format!("Таймеры · {}", station.name)
             } else {
-                format!("Будильники · {}", station.name)
+                format!(
+                    "{} · {}",
+                    if cmd == "/alarms" {
+                        "Будильники"
+                    } else {
+                        "Напоминания"
+                    },
+                    station.name
+                )
             }];
             lines.extend(items.iter().skip(page * PAGE).take(PAGE).map(schedule_line));
             if items
@@ -487,9 +594,9 @@ async fn station_command(
             if items.is_empty() {
                 lines.push(
                     if timers {
-                        "Активных таймеров нет."
+                        "Таймеров пока нет."
                     } else {
-                        "Будильников пока нет."
+                        "Расписание пусто."
                     }
                     .into(),
                 );
@@ -498,16 +605,26 @@ async fn station_command(
                 if timers {
                     "Добавить: /timer 10 Чай"
                 } else {
-                    "Добавить: /alarm 07:30 Подъём"
+                    if cmd == "/alarms" {
+                        "Добавить: /alarm 07:30 Подъём"
+                    } else {
+                        "Добавить: /remind 19:00 Полить цветы"
+                    }
                 }
                 .into(),
             );
             let mut reply = Reply::new(lines.join("\n"));
             for item in items.iter().skip(page * PAGE).take(PAGE) {
+                if let Ok(uuid) = uuid::Uuid::parse_str(&item.id) {
+                    let title: String = item.title.chars().take(42).collect();
+                    reply
+                        .keyboard
+                        .push(vec![(title, format!("/ev show {}", uuid.simple()))]);
+                }
                 if let Some(run) = &item.active_run_id {
                     let name = item.title.chars().take(35).collect::<String>();
                     let mut row = vec![(format!("Стоп · {name}"), format!("/silence {run}"))];
-                    if !timers {
+                    if item.kind == Kind::Alarm {
                         row.push((format!("Ещё 10 мин · {name}"), format!("/snooze {run}")));
                     }
                     reply.keyboard.push(row);
@@ -527,7 +644,7 @@ async fn station_command(
     }
 }
 
-fn schedule_line(item: &Schedule) -> String {
+pub(super) fn schedule_line(item: &Schedule) -> String {
     let active = item.active_run_id.is_some();
     let deadline = item
         .next_run_at
@@ -539,7 +656,7 @@ fn schedule_line(item: &Schedule) -> String {
         } else {
             "сигнал отправлен".into()
         }
-    } else if item.kind == Kind::Timer {
+    } else if item.kind == Kind::Timer && matches!(item.status.as_str(), "paused" | "scheduled") {
         let (label, ms) = if item.status == "paused" {
             ("на паузе", item.remaining_ms)
         } else {
@@ -554,6 +671,8 @@ fn schedule_line(item: &Schedule) -> String {
         format!("{} ({zone})", at.with_timezone(&zone).format("%d.%m %H:%M"))
     } else {
         match item.status.as_str() {
+            "cancelled" => "отменён",
+            "stopped" => "остановлен",
             "failed" => "ошибка",
             "missed" => "пропущен",
             "disabled" => "выключен",

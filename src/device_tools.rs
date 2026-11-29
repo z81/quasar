@@ -1,8 +1,10 @@
 //! Device health and Bluetooth management through the existing owner-only ADB transport.
 
 mod bluetooth;
+pub(crate) use bluetooth::{status as bluetooth_snapshot, session_action as bluetooth_session};
 mod bluetooth_output;
 mod probe;
+pub(crate) use probe::{collect as collect_metrics, live as live_frame};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -31,7 +33,6 @@ struct Tools {
     api: Arc<ApiState>,
     auth: Arc<AuthManager>,
     records: Mutex<HashMap<String, Arc<Mutex<Record>>>>,
-    bluetooth_jobs: tokio::sync::Semaphore,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -50,6 +51,17 @@ struct Record {
 }
 
 impl Record {
+    async fn load(api: &ApiState, duid: &str) -> Result<Self, String> {
+        let value = api
+            .storage
+            .get_control_value(&format!("{PREFIX}{duid}"))
+            .await
+            .map_err(|_| "Не удалось прочитать историю диагностики".to_owned())?;
+        Ok(value
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default())
+    }
+
     fn trim(&mut self) {
         let earliest = Utc::now().timestamp() - 86400;
         self.samples.retain(|sample| sample.at >= earliest);
@@ -102,7 +114,6 @@ pub(crate) fn router(api: Arc<ApiState>, auth: Arc<AuthManager>) -> Router {
         api,
         auth,
         records: Mutex::new(HashMap::new()),
-        bluetooth_jobs: tokio::sync::Semaphore::new(1),
     });
     start_monitor(&state);
     Router::new()
@@ -127,15 +138,7 @@ impl Tools {
         if let Some(record) = self.records.lock().await.get(duid).cloned() {
             return Ok(record);
         }
-        let value = self
-            .api
-            .storage
-            .get_control_value(&format!("{PREFIX}{duid}"))
-            .await
-            .map_err(|_| failure("Не удалось прочитать историю диагностики"))?;
-        let mut record: Record = value
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
+        let mut record = Record::load(&self.api, duid).await.map_err(failure)?;
         record.duid = duid.to_owned();
         record.trim();
         let mut records = self.records.lock().await;
@@ -157,6 +160,15 @@ impl Tools {
         let saved = self.record(duid).await?.lock().await.target.clone();
         operations::resolve(&self.api, duid, query.target().or(saved)).await
     }
+}
+
+pub(crate) async fn station_target(
+    api: &ApiState,
+    station: &crate::stations::StationSummary,
+) -> Result<Target, String> {
+    let saved = Record::load(api, &station.duid).await?.target;
+    operations::resolve_station(station, saved)
+        .map_err(|_| "Для этой колонки нет доступного адреса ADB".into())
 }
 
 #[derive(Default, Deserialize)]
@@ -390,24 +402,10 @@ async fn logs(
         Ok(target) => target,
         Err(response) => return response,
     };
-    let command = if query.source == "dmesg" {
-        format!("dmesg | tail -n {}", query.lines)
-    } else if query.source == "system" {
-        format!("tail -n {} /var/log/messages", query.lines)
-    } else {
-        format!(
-            "tail -n {} {}",
-            query.lines,
-            operations::quote(&format!("/data/quasar/daemons_logs/{}", query.source))
-        )
-    };
-    let (code, output) = match operations::execute(&target, &command).await {
-        Ok(result) => result,
+    let output = match read_log(&target, &query.source, query.lines).await {
+        Ok(bytes) => bytes,
         Err(error) => return failure(error),
     };
-    if code != 0 {
-        return failure("Журнал недоступен на этой прошивке");
-    }
     let filter = query.filter.to_lowercase();
     let source = String::from_utf8_lossy(&output);
     let text = source
@@ -431,6 +429,32 @@ async fn logs(
         text.truncate(end);
     }
     Json(json!({"source":query.source,"text":text,"truncated":truncated,"at":Utc::now().timestamp()})).into_response()
+}
+
+pub(crate) async fn read_log(
+    target: &Target,
+    source: &str,
+    lines: usize,
+) -> Result<Vec<u8>, String> {
+    if !probe::valid_log_name(source) || !(1..=1000).contains(&lines) {
+        return Err("Выберите доступный журнал".into());
+    }
+    let command = if source == "dmesg" {
+        format!("dmesg | tail -n {}", lines)
+    } else if source == "system" {
+        format!("tail -n {} /var/log/messages", lines)
+    } else {
+        format!(
+            "tail -n {} {}",
+            lines,
+            operations::quote(&format!("/data/quasar/daemons_logs/{}", source))
+        )
+    };
+    let (code, output) = operations::execute(target, &command).await?;
+    if code != 0 {
+        return Err("Журнал недоступен на этой прошивке".into());
+    }
+    Ok(output)
 }
 
 async fn live(
@@ -504,13 +528,7 @@ async fn bluetooth_action(
         Ok(target) => target,
         Err(response) => return response,
     };
-    let Ok(_permit) = state.bluetooth_jobs.try_acquire() else {
-        return operations::error(
-            StatusCode::CONFLICT,
-            "Дождитесь завершения текущего действия Bluetooth",
-        );
-    };
-    let _device_guard = match operations::exclusive(&target).await {
+    let _guard = match bluetooth::job(&target).await {
         Ok(guard) => guard,
         Err(error) => return operations::error(StatusCode::CONFLICT, error),
     };

@@ -67,7 +67,7 @@ fn objects(text: &str) -> BTreeMap<String, BTreeMap<String, Value>> {
     output
 }
 
-pub(super) async fn status(target: &Target) -> Result<Value, String> {
+pub(crate) async fn status(target: &Target) -> Result<Value, String> {
     let command=format!("command -v dbus-send >/dev/null || exit 2\n{DUMP}\nprintf '\\n@@output\\n'\nbluealsactl status 2>/dev/null\nprintf '\\n@@end\\n'\n{}",super::bluetooth_output::probe_script());
     let (code, output) = operations::execute(target, &command).await?;
     if code == 2 {
@@ -153,6 +153,64 @@ pub(super) async fn action(
         return status(target).await;
     }
     let before = status(target).await?;
+    apply(target, &before, action, mac).await
+}
+
+/// Resolve the device against the fresh BlueZ inventory while holding the HTTP operation locks.
+pub(crate) async fn session_action(
+    target: &Target,
+    action: &str,
+    requested: &str,
+) -> Result<Value, String> {
+    let _guard = job(target).await?;
+    let before = status(target).await?;
+    let mac = match action {
+        "scan" if requested.is_empty() => None,
+        "connect" | "disconnect" => {
+            let device = before["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|device| {
+                    device["paired"] == true
+                        && device["mac"]
+                            .as_str()
+                            .is_some_and(|m| m.eq_ignore_ascii_case(requested))
+                })
+                .ok_or("Устройство отсутствует среди сопряжённых. Обновите список Bluetooth")?;
+            if device["connected"] == (action == "connect") {
+                return Ok(before);
+            }
+            Some(device["mac"].as_str().ok_or("Адрес Bluetooth недоступен")?)
+        }
+        _ => return Err("Выберите устройство в разделе Bluetooth".into()),
+    };
+    apply(target, &before, action, mac).await
+}
+
+pub(super) async fn job(
+    target: &Target,
+) -> Result<
+    (
+        tokio::sync::SemaphorePermit<'static>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    String,
+> {
+    static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = JOBS
+        .try_acquire()
+        .map_err(|_| "Дождитесь завершения текущего действия Bluetooth")?;
+    let guard = operations::exclusive(target).await?;
+    Ok((permit, guard))
+}
+
+async fn apply(
+    target: &Target,
+    before: &Value,
+    action: &str,
+    mac: Option<&str>,
+) -> Result<Value, String> {
     if before["available"] != true {
         return Err(before["reason"]
             .as_str()

@@ -64,6 +64,8 @@ pub enum Action {
         session_id: String,
         callback_id: u32,
         endpoint_id: String,
+        #[serde(default)]
+        decline: bool,
     },
     Cancel {
         session_id: String,
@@ -346,6 +348,7 @@ impl Station {
                 session_id,
                 callback_id,
                 endpoint_id,
+                decline,
             } => {
                 if !self.supports(EDirectiveType::IotFinishDiscoveryDirectiveType) {
                     return Err("Станция не сообщила о поддержке подтверждения устройства");
@@ -377,18 +380,26 @@ impl Station {
                     discovery::TFinishDiscoveryDirective {
                         name: name.into(),
                         accepted_ids: Vec::new(),
-                        accepted_endpoints: vec![discovery::TEndpointInfo {
-                            id: endpoint_id,
-                            protocol,
-                        }],
+                        accepted_endpoints: if decline {
+                            Vec::new()
+                        } else {
+                            vec![discovery::TEndpointInfo {
+                                id: endpoint_id,
+                                protocol,
+                            }]
+                        },
                         system_info: session.system_info.clone(),
                         callback_id,
                     },
                 );
                 session.status = "confirming";
                 session.callback_id = None;
-                session.message =
-                    "Подтверждение отправлено. Ожидаем завершения подключения станцией.".into();
+                session.message = if decline {
+                    "Отказ отправлен. Ожидаем завершения поиска станцией."
+                } else {
+                    "Подтверждение отправлено. Ожидаем завершения подключения станцией."
+                }
+                .into();
                 Ok(command)
             }
             Action::OnOff { endpoint_id, on } => {

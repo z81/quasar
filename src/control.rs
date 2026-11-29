@@ -58,6 +58,17 @@ pub struct Control {
 }
 
 impl Control {
+    pub(crate) async fn history(&self, duid: Option<&str>) -> Vec<CommandRecord> {
+        let mut records: Vec<_> = self.records.lock().await.values()
+            .filter(|r| duid.is_none_or(|id| r.duid == id)).cloned().collect();
+        records.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        records
+    }
+
+    pub(crate) async fn station_record(&self, duid: &str, id: &str) -> Option<CommandRecord> {
+        self.records.lock().await.get(id).filter(|r| r.duid == duid).cloned()
+    }
+
     pub async fn load(storage: Arc<Storage>) -> Result<Arc<Self>> {
         let mut records = HashMap::new();
         for value in storage
@@ -319,9 +330,7 @@ async fn status(State(control): State<Arc<Control>>) -> Json<Value> {
     Json(json!({"persistent":control.storage.is_persistent()}))
 }
 async fn history(State(control): State<Arc<Control>>) -> Json<Vec<CommandRecord>> {
-    let mut records: Vec<_> = control.records.lock().await.values().cloned().collect();
-    records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    Json(records)
+    Json(control.history(None).await)
 }
 async fn clear_history(State(control): State<Arc<Control>>) -> Response {
     let mut records = control.records.lock().await;

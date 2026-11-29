@@ -3,7 +3,7 @@
 //! invalid ones get 400 or 422 with what is wrong.
 
 pub(crate) mod raw_directive;
-mod display;
+pub(crate) mod display;
 mod sound;
 
 use std::sync::Arc;
@@ -41,6 +41,7 @@ impl ApiState {
 }
 
 pub fn router(state: Arc<ApiState>, auth: Arc<crate::auth::AuthManager>) -> Router {
+    let automations = crate::automations::start(state.clone(), auth.clone());
     Router::new()
         .route("/devices", get(devices))
         .route("/home-assistant", get(crate::home_assistant::dashboard))
@@ -79,10 +80,10 @@ pub fn router(state: Arc<ApiState>, auth: Arc<crate::auth::AuthManager>) -> Rout
         .fallback(|| async { (StatusCode::NOT_FOUND, "NOT_FOUND") })
         .with_state(state.clone())
         .merge(crate::device_access::router(state.clone(), auth.clone()))
-        .merge(crate::telegram::router(state.clone(), auth.clone()))
+        .merge(crate::telegram::router(state.clone(), auth.clone(), automations.clone()))
         .merge(crate::display_widgets::router(state.clone(), auth.clone()))
         .merge(crate::animation_presets::router(state.clone(), auth.clone()))
-        .merge(crate::automations::router(state.clone(), auth.clone()))
+        .merge(crate::automations::router(automations))
         .merge(crate::device_tools::router(state.clone(), auth.clone()))
         .merge(crate::maintenance::router(state.clone(), auth.clone()))
         .merge(crate::station_preferences::router(state.clone(), auth.clone()))

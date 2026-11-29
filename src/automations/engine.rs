@@ -228,7 +228,7 @@ pub(super) async fn wake(
     }
 }
 
-async fn launch_document(
+pub(super) async fn launch_document(
     state: Arc<AutomationState>,
     duid: String,
     scenario_id: String,
@@ -260,7 +260,14 @@ async fn launch_document(
         steps,
     };
     state.record(&duid, &run).await?;
-    running.insert(duid.clone(), (id.clone(), cancel.clone()));
+    running.insert(
+        duid.clone(),
+        super::ActiveRun {
+            id: id.clone(),
+            cancel: cancel.clone(),
+            telegram_allowed: document.telegram_allowed(&scenario_id),
+        },
+    );
     drop(running);
     let task = tokio::spawn(async move {
         let mut run = run;

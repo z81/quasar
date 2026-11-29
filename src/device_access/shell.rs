@@ -77,15 +77,7 @@ pub(super) async fn handle(
         ClientMessage::DisplaySequence { frames, repeat } => {
             let script = super::display::sequence_script(&frames, repeat).map_err(Error::Request)?;
             let (status, output) = execute(connection, &script).await.map_err(|_| Error::Transport)?;
-            if status != 0 {
-                return Err(Error::Request(match status {
-                    2 => "Дисплей Миди недоступен на этой колонке",
-                    3 | 4 => "Дисплей занят; повторите после окончания текущего показа",
-                    7 => "Не удалось подтвердить восстановление состояния дисплея",
-                    _ => "Не удалось показать анимацию",
-                }.into()));
-            }
-            Ok(json!({"type":"display_done","outcome":String::from_utf8_lossy(&output).trim()}))
+            display_result(status, &output)
         }
         ClientMessage::RingAnimation {
             target,
@@ -99,22 +91,9 @@ pub(super) async fn handle(
             let (status, output) = execute(connection, &script)
                 .await
                 .map_err(|_| Error::Transport)?;
-            let message = match status {
-                0 => None,
-                2 => Some("Управление выбранной подсветкой Миди на этой колонке недоступно"),
-                3 => Some("Подсветка занята штатной индикацией. Повторите позже"),
-                4 => Some("На верхней панели уже выполняется анимация"),
-                5 => Some("Не удалось сохранить состояние подсветки"),
-                6 => Some("Не удалось вывести кадр подсветки"),
-                7 => Some("Не удалось полностью восстановить подсветку после показа"),
-                _ => Some("Колонка не выполнила анимацию подсветки"),
-            };
-            if let Some(message) = message {
-                return Err(Error::Request(message.into()));
-            }
-            let mut result = display_result(output)?;
-            result["type"] = json!("ring_done");
-            Ok(result)
+            let outcome = super::ring::result(status, &output)
+                .map_err(|message| Error::Request(message.into()))?;
+            Ok(json!({"type":"ring_done","outcome":outcome}))
         }
         ClientMessage::DisplayFrame {
             segments,
@@ -126,8 +105,7 @@ pub(super) async fn handle(
             let (status, output) = execute(connection, &script)
                 .await
                 .map_err(|_| Error::Transport)?;
-            ensure_display_status(status)?;
-            display_result(output)
+            display_result(status, &output)
         }
         ClientMessage::DisplayText {
             text,
@@ -139,8 +117,7 @@ pub(super) async fn handle(
             let (status, output) = execute(connection, &script)
                 .await
                 .map_err(|_| Error::Transport)?;
-            ensure_display_status(status)?;
-            display_result(output)
+            display_result(status, &output)
         }
         ClientMessage::DisplayAnimation {
             animation,
@@ -152,8 +129,7 @@ pub(super) async fn handle(
             let (status, output) = execute(connection, &script)
                 .await
                 .map_err(|_| Error::Transport)?;
-            ensure_display_status(status)?;
-            display_result(output)
+            display_result(status, &output)
         }
         ClientMessage::List { path: value } => {
             let quoted = path(&value)?;
@@ -261,30 +237,10 @@ pub(super) async fn handle(
     }
 }
 
-fn display_result(output: Vec<u8>) -> Result<Value, Error> {
-    let outcome = std::str::from_utf8(&output)
-        .map(str::trim)
-        .unwrap_or_default();
-    if !matches!(outcome, "completed" | "interrupted") {
-        return Err(Error::Request(
-            "Колонка не подтвердила результат показа".into(),
-        ));
-    }
+fn display_result(status: i32, output: &[u8]) -> Result<Value, Error> {
+    let outcome = super::display::result(status, output)
+        .map_err(|message| Error::Request(message.into()))?;
     Ok(json!({"type":"display_done","outcome":outcome}))
-}
-
-fn ensure_display_status(status: i32) -> Result<(), Error> {
-    let message = match status {
-        0 => return Ok(()),
-        2 => "Эта оболочка не поддерживает дисплей Миди или нужные команды",
-        3 => "Дисплей занят системной синхронизацией. Повторите позже",
-        4 => "На дисплее уже выполняется другой показ",
-        5 => "Не удалось прочитать состояние сегментов дисплея",
-        6 => "Не удалось записать состояние сегментов дисплея",
-        7 => "Показ завершён, но восстановить дисплей полностью не удалось",
-        _ => "Колонка не выполнила команду дисплея",
-    };
-    Err(Error::Request(message.into()))
 }
 
 fn ensure_status(status: i32) -> Result<(), Error> {

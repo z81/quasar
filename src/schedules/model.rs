@@ -173,7 +173,7 @@ pub struct Schedule {
 }
 
 impl Schedule {
-    pub(super) fn input(&self) -> Input {
+    pub(crate) fn input(&self) -> Input {
         Input {
             kind: self.kind,
             title: self.title.clone(),

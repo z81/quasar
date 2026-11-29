@@ -485,6 +485,9 @@ async def command(bridge, duid, name, arguments):
     if name in ("generate_music", "start_music_radio"):
         return await bridge.start(duid, arguments, name == "start_music_radio")
     session = bridge.sessions.get(duid)
+    if name in ("pause_generated_music", "resume_generated_music", "stop_music_radio") and "expected_session" in arguments:
+        if session is None or arguments["expected_session"] != session.id:
+            raise HTTPException(409, "Сеанс музыки уже сменился")
     if name == "generated_music_library":
         return bridge.library.snapshot(duid)
     if name in ("play_generated_track", "play_generated_playlist"):
